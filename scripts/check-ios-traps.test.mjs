@@ -149,7 +149,7 @@ test('W2: flags iPhone/iPad UA checks in any order or .includes without maxTouch
   assert.equal(scanContent(good, 'device.ts').filter((h) => h.id === 'W2').length, 0);
 });
 
-test('W3: flags unpadded new Date("2026-3-5") in source AND built JS bundles (< 26.0), recommends numeric constructor', () => {
+test('W3: flags unpadded new Date("2026-3-5") in source AND built JS bundles (< 26.4), recommends numeric constructor', () => {
   const unpadded = `const d = new Date('2026-3-5');`;
   const srcHits = scanContent(unpadded, 'date.ts', { minSafariVersion: 1805 });
   assert.equal(srcHits.filter((h) => h.id === 'W3' && h.severity === 'error').length, 1);
@@ -411,6 +411,19 @@ const CASES = [
   ['m1 object class',1,`<div :class="{ fixed: open, 'h-screen': open }"></div>`,'A.vue','M1'],
   ['cookie delete maxage 0 tpl',0,"document.cookie = `a=; Max-Age=0; path=/`;",'a.ts','W6'],
   ['suppress',0,`// ios-safari-pitfalls-ignore\nconst d = new Date('2026-3-5');`,'a.ts','W3'],
+  ['for await loop body',1,`async function run(stream) { for await (const url of stream) { window.open(url); } }`,'a.ts','W4'],
+  ['then generic arrow',1,`fetchUrl().then(async <T>(u: T) => { window.open(String(u)); });`,'a.ts','W4'],
+  ['nested generic function',1,`async function run<T extends Map<string, number>>(x: T) { const u = await f(); window.open(u); }`,'a.ts','W4'],
+  ['css escaped quote before rules',1,`.icon::before { content: "\\""; } .modal { position: fixed; } .modal .hd { position: sticky; top: 0; }`,'a.css','V1'],
+  ['css unrelated hyphenated block',0,`.header { position: fixed; } .header-banner { position: sticky; top: 0; }`,'a.css','V1'],
+  ['vue template prose lookbehind',0,`<template><p>Avoid (?<=...) lookbehind in Safari 16.3</p></template>`,'Docs.vue','V5',{ minSafariVersion: 1603 }],
+  ['js prose string lookbehind',0,`const tip = 'Avoid (?<=...) lookbehind in Safari 16.3';`,'tip.ts','V5',{ minSafariVersion: 1603 }],
+  ['source RegExp() without new',1,`const r = RegExp('(?<=a)b');`,'r.ts','V5',{ minSafariVersion: 1603 }],
+  ['vue template url iphone ipad',0,`<template><a href="/compare-iphone-ipad/">Compare</a></template>`,'Nav.vue','W2'],
+  ['js url string iphone ipad',0,`const link = 'https://example.com/compare-iphone-ipad/';`,'nav.ts','W2'],
+  ['vue template prose iPhone OS',0,`<template><p>CPU iPhone OS 18_6</p></template>`,'Help.vue','V3'],
+  ['vue single-line custom block',0,`<docs>new Date("2026-3-5")</docs>\n<template><div /></template>`,'A.vue','W3'],
+  ['tsx generic component tag',1,`export const X = () => <Modal<Item> className="fixed"><header className="sticky" /></Modal>;`,'A.tsx','V1'],
 ];
 
 for (const [name, expected, source, file, rule, options] of CASES) {
@@ -438,15 +451,23 @@ test('every "Wrong" example in the catalog is reported and every "Safe" example 
   assert.ok(seen.Wrong >= 5 && seen.Safe >= 8, JSON.stringify(seen));
 });
 
-test('V2: origin-when-cross-origin keeps same-origin paths, and the last known policy in a list wins', async () => {
+test('V2: origin-when-cross-origin keeps same-origin paths, last known policy wins, and invalid/empty policy is an error', async () => {
   const check = async (policy) => {
     const fetchImpl = async () => ({ status: 200, headers: new Headers({ 'referrer-policy': policy }) });
     const { findings } = await checkUrlReferrerPolicy('http://localhost/', { env: {}, fetchImpl });
-    return findings.length;
+    return findings;
   };
-  assert.equal(await check('origin-when-cross-origin'), 0);
-  assert.equal(await check('no-referrer, strict-origin-when-cross-origin'), 0);
-  assert.equal(await check('strict-origin-when-cross-origin, origin'), 1);
+  assert.equal((await check('origin-when-cross-origin')).length, 0);
+  assert.equal((await check('no-referrer, strict-origin-when-cross-origin')).length, 0);
+  assert.equal((await check('strict-origin-when-cross-origin, origin')).length, 1);
+
+  const typoHits = await check('strict-origin-when-cross');
+  assert.equal(typoHits.length, 1);
+  assert.equal(typoHits[0].severity, 'error');
+
+  const emptyHits = await check('   ');
+  assert.equal(emptyHits.length, 1);
+  assert.equal(emptyHits[0].severity, 'error');
 });
 
 test('V2: a redirect to a host that is not allowed is refused before it is requested', async () => {
