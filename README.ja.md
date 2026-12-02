@@ -26,7 +26,7 @@
 | | `V5` | 正規表現の後読み `(?<=...)` / `(?<!...)` がパース時 `SyntaxError` | Safari <= 16.3 |
 | **Safari / WebKit** | `W1` | 仮想キーボードは `visualViewport` のみ縮小（`interactive-widget` 安定版未対応・27.3 beta 対応） | iOS WebKit |
 | | `W2` | iPadOS デスクトップモードの UA が `Macintosh` を返す | iPadOS 13+ |
-| | `W3` | ゼロ埋めなしの `new Date('2026-3-5')` が `Invalid Date`（`new Date(y, m - 1, d)` を使用、UTC 変換になるゼロ埋め不可） | WebKit <= 18.5（26.0 正常） |
+| | `W3` | ゼロ埋めなしの `new Date('2026-3-5')` が `Invalid Date`（`new Date(y, m - 1, d)` を使用、UTC 変換になるゼロ埋め不可） | WebKit 17.0–18.5（26.4 以降は正常） |
 | | `W4` | 非同期 `clipboard` / `window.open()` のジェスチャー失効＋`window.open(..., 'noopener'\|'noreferrer')` が `null` | Safari / WebKit |
 | | `W5` | `<button>`・`<a>`・checkbox のクリックでフォーカスが移動しない | Safari（macOS/iOS） |
 | | `W6` | WebKit ITP が JS `document.cookie`（最大 7 日／リンク装飾 24 時間）とストレージ（Safari 利用 7 日間）を別々に制限 | 全 WebKit |

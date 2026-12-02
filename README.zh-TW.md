@@ -12,7 +12,7 @@
 
 市面上多數 Safari／行動端 Skill 偏向通用體感優化或事後 QA 百科全書。但在真實線上環境裡，最難防的往往是**看起來完全合標準的一般 CSS、JS 與 HTTP 寫法**：
 
-1. **語法合法，但執行行為不同**：未補零日期 `new Date('2026-3-5')`（WebKit <= 18.5 回 `Invalid Date`，Chrome 正常；且補零成 `'2026-03-05'` 會從當地午夜偏移成 UTC 午夜）、WebKit 26.x 省略 `Referrer-Policy`、Safari 點 `<button>` 不移焦點、ITP 7 天／24 小時限制，或對需要再跳轉的 `window.open()` 誤帶 `'noopener'`／`'noreferrer'`（依規格回傳 `null`），一般 lint 全都不會報錯。
+1. **語法合法，但執行行為不同**：未補零日期 `new Date('2026-3-5')`（WebKit 17.0–18.5 回 `Invalid Date`，Chrome 正常；且補零成 `'2026-03-05'` 會從當地午夜偏移成 UTC 午夜）、WebKit 26.x 省略 `Referrer-Policy`、Safari 點 `<button>` 不移焦點、ITP 7 天／24 小時限制，或對需要再跳轉的 `window.open()` 誤帶 `'noopener'`／`'noreferrer'`（依規格回傳 `null`），一般 lint 全都不會報錯。
 2. **建置工具鏈會把「安全原始碼」編譯成「舊 Safari 失效寫法」**：即使原始碼寫 `@media (min-width: 768px)`，PostCSS／Tailwind CSS v4 打包後會轉成 `@media (width >= 768px)`，Safari 16.3 以下會直接忽略——只掃原始碼抓不到，必須掃**打包產物**。
 3. **特定版本回歸會躲過 DOM 探針與模擬器**：iOS 26 上 `fixed` 浮層裡的 `sticky` 沒畫出來時，`getBoundingClientRect()` 與 `elementFromPoint()` 全部回報正常；WebKit 26.x 跨站換 process 會沿用前頁 `Referrer-Policy`（WebKit Bug `309645`，Safari 27 已列修正）；iOS 26 起 Safari UA 凍結系統版本號（`18_6`、`18_7`）。
 4. **與現有相容性工具清楚分工**：新版 JS／CSS 語法與 Web API 支援度（如 `Set.union()`、RegExp `v`、CSS nesting、`Object.groupBy()`、`Promise.withResolvers()`、`text-wrap: balance`、`anchor-name`、`requestIdleCallback`），交由 `eslint-plugin-compat`、`es-check` 與 Stylelint 相容性外掛搭配 `browserslist` 把關；本 Skill 專注在工具抓不到的**「語法合法但行為／繪製不同」**地雷。
@@ -31,7 +31,7 @@
 | | `V5` | 正規表示式 lookbehind（`(?<=...)`／`(?<!...)`）解析期直接拋 `SyntaxError` | Safari <= 16.3 |
 | **Safari／WebKit 專屬** | `W1` | 鍵盤只縮 `visualViewport`（`interactive-widget` 正式版未支援，27.3 beta 已支援） | iOS WebKit |
 | | `W2` | iPadOS 桌面模式 UA 回報 `Macintosh`，導致裝置判斷與抽樣漏抓 | iPadOS 13 起 |
-| | `W3` | 未補零日期 `new Date('2026-3-5')` 回 `Invalid Date`（改用 `new Date(y, m - 1, d)`，勿補零成 UTC 日期） | WebKit <= 18.5（26.0 正常） |
+| | `W3` | 未補零日期 `new Date('2026-3-5')` 回 `Invalid Date`（改用 `new Date(y, m - 1, d)`，勿補零成 UTC 日期） | WebKit 17.0–18.5（26.4 起確認正常） |
 | | `W4` | 非同步 `clipboard`／`window.open()` 手勢逾時＋`window.open(..., 'noopener'\|'noreferrer')` 回 `null` | Safari／WebKit |
 | | `W5` | 點擊 `<button>`、`<a>`、checkbox 不會取得 focus（`activeElement` 掉回 `BODY`） | Safari（macOS/iOS） |
 | | `W6` | WebKit ITP 分別限制 JS `document.cookie`（最長 7 天／帶追蹤參數 24 小時）與儲存（有用 Safari 滿 7 天） | 全 WebKit |
