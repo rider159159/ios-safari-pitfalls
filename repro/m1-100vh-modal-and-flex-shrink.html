@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>M1 Repro — 100vh modal clipping &amp; flex shrink-to-fit</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, sans-serif; line-height: 1.5; padding-bottom: 120vh; }
+    .bar { padding: 0.75rem 1rem; background: #111; color: #fff; display: flex; gap: 0.5rem; flex-wrap: wrap; }
+    button { font-size: 16px; padding: 0.45rem 0.7rem; border-radius: 6px; border: 1px solid #555; cursor: pointer; }
+    .info { padding: 1rem; }
+
+    /* Mode A: 100vh + translateY(-50%) */
+    .overlay-vh {
+      position: fixed;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100vh;
+      background: rgba(0, 0, 0, 0.55);
+      display: none;
+    }
+    .overlay-vh .panel {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      width: calc(100% - 2rem);
+      max-width: 520px;
+      height: 92vh;
+      background: #fff;
+      border-radius: 12px;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* Mode B: inset-0 + flex WITHOUT explicit width on panel (flex shrink trap!) */
+    .overlay-flex-shrink {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.55);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 1rem;
+    }
+    .overlay-flex-shrink .panel {
+      /* Missing width: 100% — collapses to intrinsic short text width! */
+      max-width: 520px;
+      max-height: 90dvh;
+      background: #fff;
+      border-radius: 12px;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* Mode C: inset-0 + flex + explicit width + dvh */
+    .overlay-safe {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.55);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 1rem;
+    }
+    .overlay-safe .panel {
+      width: 100%;
+      max-width: 520px;
+      max-height: 90dvh;
+      background: #fff;
+      border-radius: 12px;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .open { display: flex !important; }
+    .overlay-vh.open { display: block !important; }
+    .head { padding: 0.85rem 1rem; background: #1d4ed8; color: #fff; border-radius: 12px 12px 0 0; display: flex; justify-content: space-between; align-items: center; flex-shrink: 0; }
+    .body { padding: 1rem; overflow-y: auto; flex: 1; }
+    .foot { padding: 0.85rem 1rem; border-top: 1px solid #e5e7eb; flex-shrink: 0; display: flex; justify-content: flex-end; }
+  </style>
+</head>
+<body>
+  <div class="bar">
+    <button data-open="m-vh">Broken: 100vh + translate</button>
+    <button data-open="m-shrink">Trap: flex without width</button>
+    <button data-open="m-safe">Safe: inset-0 + width:100% + dvh</button>
+    <a href="./index.html" style="color:#93c5fd;align-self:center;margin-left:auto;">&larr; Lab Index</a>
+  </div>
+
+  <div class="info">
+    <p>Test on iPhone Safari with the address bar <strong>expanded</strong> and <strong>collapsed</strong>. Notice how <code>100vh</code> clips the header/footer when the bar is expanded, and how <code>flex</code> centering collapses a short-copy modal without <code>width: 100%</code>.</p>
+    <p id="panel-readout"></p>
+  </div>
+
+  <div class="overlay-vh" id="m-vh">
+    <div class="panel">
+      <div class="head"><span>100vh Modal Header</span><button data-close>Close</button></div>
+      <div class="body"><p>Top header and bottom CTA get clipped on iPhone Safari when the URL bar is expanded because <code>100vh</code> equals the collapsed-bar height.</p></div>
+      <div class="foot"><button data-close>Bottom Primary CTA</button></div>
+    </div>
+  </div>
+
+  <div class="overlay-flex-shrink" id="m-shrink">
+    <div class="panel">
+      <div class="head"><span>Short Title</span><button data-close>&times;</button></div>
+      <div class="body"><p>Short copy.</p></div>
+      <div class="foot"><button data-close>OK</button></div>
+    </div>
+  </div>
+
+  <div class="overlay-safe" id="m-safe">
+    <div class="panel">
+      <div class="head"><span>Safe Modal (inset-0 + dvh)</span><button data-close>Close</button></div>
+      <div class="body"><p>Full width up to <code>max-width: 520px</code>, adapts smoothly to dynamic URL bar height via <code>90dvh</code>.</p></div>
+      <div class="foot"><button data-close>Bottom Primary CTA</button></div>
+    </div>
+  </div>
+
+  <script>
+    const readout = document.getElementById('panel-readout');
+    document.querySelectorAll('[data-open]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const el = document.getElementById(btn.dataset.open);
+        el.classList.add('open');
+        requestAnimationFrame(() => {
+          const rect = el.querySelector('.panel').getBoundingClientRect();
+          readout.textContent = `Last opened ${btn.dataset.open}: panel rendered ${Math.round(rect.width)}px x ${Math.round(rect.height)}px`;
+        });
+      });
+    });
+    document.querySelectorAll('[data-close]').forEach((btn) => {
+      btn.addEventListener('click', () => btn.closest('[id^="m-"]').classList.remove('open'));
+    });
+  </script>
+</body>
+</html>

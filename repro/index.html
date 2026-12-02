@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>iOS Safari Silent Pitfalls — Minimal Repro Lab</title>
+  <style>
+    :root { color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    body { margin: 0; padding: 1.25rem; max-width: 780px; margin-inline: auto; line-height: 1.5; }
+    h1 { font-size: 1.35rem; margin-top: 0; }
+    .card { border: 1px solid color-mix(in srgb, currentColor 20%, transparent); border-radius: 10px; padding: 1rem; margin: 1rem 0; }
+    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.85rem; }
+    pre { overflow-x: auto; padding: 0.75rem; border-radius: 6px; background: color-mix(in srgb, currentColor 8%, transparent); margin: 0.5rem 0 0; }
+    ul { padding-left: 1.2rem; }
+    li { margin: 0.5rem 0; }
+    a { font-weight: 600; }
+    .probe-ruler { position: fixed; left: -9999px; width: 1px; pointer-events: none; }
+    .r-vh { height: 100vh; }
+    .r-dvh { height: 100dvh; }
+    .r-svh { height: 100svh; }
+  </style>
+</head>
+<body>
+  <h1>iOS Safari &amp; WebKit Silent Pitfalls — Repro Lab</h1>
+  <p>Open these zero-dependency pages on a real iPhone/iPad (over LAN) and compare against desktop Chromium.</p>
+
+  <div class="card">
+    <strong>Interactive Repro Pages</strong>
+    <ul>
+      <li><a href="./v1-fixed-sticky-ios26.html">V1 — <code>sticky</code> inside <code>fixed</code> modal fails to paint (iOS 26)</a></li>
+      <li><a href="./w1-grid-1fr-overflow.html">W1 — CSS Grid <code>1fr</code> vs <code>minmax(0, 1fr)</code> horizontal overflow</a></li>
+      <li><a href="./m1-100vh-modal-and-flex-shrink.html">M1 — <code>100vh</code> modal clipping &amp; flex shrink-to-fit collapse</a></li>
+      <li><a href="./w4-w5-w6-js-traps.html">W4 / W5 / W6 — <code>new Date()</code>, async <code>clipboard</code>/<code>window.open</code>, and <code>&lt;button&gt;</code> focus</a></li>
+    </ul>
+  </div>
+
+  <div class="card">
+    <strong>Live Environment Probe (V3 UA Freeze, W2 VisualViewport, W3 iPadOS)</strong>
+    <pre id="probe">Measuring...</pre>
+  </div>
+
+  <div class="probe-ruler r-vh" id="r-vh"></div>
+  <div class="probe-ruler r-dvh" id="r-dvh"></div>
+  <div class="probe-ruler r-svh" id="r-svh"></div>
+
+  <script>
+    function parseIosSafe(ua) {
+      const safariVer = ua.match(/\bVersion\/(\d+\.\d+)/);
+      if (safariVer && /Safari\//.test(ua) && !/(CriOS|FxiOS|EdgiOS|OPiOS)/.test(ua)) {
+        return { source: 'Version/ (Safari)', version: safariVer[1] };
+      }
+      const osVer = ua.match(/\bOS (\d+)_(\d+)/);
+      return osVer ? { source: 'OS token', version: `${osVer[1]}.${osVer[2]}` } : { source: 'none', version: null };
+    }
+
+    function updateProbe() {
+      const ua = navigator.userAgent;
+      const naiveOs = (ua.match(/\bOS (\d+)_(\d+)/) || [])[0] || '(none)';
+      const safeIos = parseIosSafe(ua);
+      const isIpadDesktop = /Macintosh/.test(ua) && navigator.maxTouchPoints > 1;
+      const vv = window.visualViewport;
+      const out = {
+        userAgent: ua,
+        naiveOsMatch: naiveOs,
+        v3SafeIosParse: safeIos,
+        maxTouchPoints: navigator.maxTouchPoints,
+        w3IpadDesktopModeDetected: isIpadDesktop,
+        windowInner: `${window.innerWidth} x ${window.innerHeight}`,
+        visualViewport: vv ? `${Math.round(vv.width)} x ${Math.round(vv.height)} (offsetTop=${Math.round(vv.offsetTop)}, scale=${vv.scale.toFixed(2)})` : 'unsupported',
+        cssHeightsPx: {
+          '100vh': Math.round(document.getElementById('r-vh').getBoundingClientRect().height),
+          '100dvh': Math.round(document.getElementById('r-dvh').getBoundingClientRect().height),
+          '100svh': Math.round(document.getElementById('r-svh').getBoundingClientRect().height),
+        },
+      };
+      document.getElementById('probe').textContent = JSON.stringify(out, null, 2);
+    }
+
+    updateProbe();
+    window.addEventListener('resize', updateProbe);
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', updateProbe);
+      window.visualViewport.addEventListener('scroll', updateProbe);
+    }
+  </script>
+</body>
+</html>

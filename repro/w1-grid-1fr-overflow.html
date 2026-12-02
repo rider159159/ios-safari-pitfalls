@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>W1 Repro — Grid 1fr vs minmax(0, 1fr) horizontal overflow</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, sans-serif; line-height: 1.5; }
+    .bar { padding: 0.75rem 1rem; background: #111; color: #fff; display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; }
+    button { font-size: 16px; padding: 0.4rem 0.7rem; border-radius: 6px; border: 1px solid #555; cursor: pointer; }
+    .meter { margin: 1rem; padding: 0.75rem 1rem; border-radius: 8px; background: #f3f4f6; font-family: ui-monospace, monospace; font-size: 13px; }
+    .meter.overflow { background: #fee2e2; color: #991b1b; }
+    .meter.ok { background: #dcfce7; color: #166534; }
+    .grid-demo { margin: 1rem; border: 2px solid #2563eb; border-radius: 8px; padding: 0.5rem; display: grid; gap: 0.5rem; }
+    .grid-demo.broken { grid-template-columns: 1fr 1fr; }
+    .grid-demo.fixed { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+    .cell { background: #eff6ff; padding: 0.5rem; border-radius: 6px; }
+    .tab-row { display: flex; }
+    .long-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .grid-demo.fixed .cell, .grid-demo.fixed .tab-row { min-width: 0; }
+  </style>
+</head>
+<body>
+  <div class="bar">
+    <button id="btn-broken">Use 1fr 1fr (Broken)</button>
+    <button id="btn-fixed">Use minmax(0, 1fr) (Fixed)</button>
+    <a href="./index.html" style="color:#93c5fd;margin-left:auto;">&larr; Lab Index</a>
+  </div>
+
+  <div class="meter" id="meter">Measuring...</div>
+
+  <div class="grid-demo broken" id="demo">
+    <div class="cell">
+      <div class="tab-row">
+        <span class="long-label">VeryLongUnbrokenDynamicBackendTabCategoryLabelThatExceeds393pxMobileViewportWidth</span>
+      </div>
+    </div>
+    <div class="cell">Short Tab</div>
+  </div>
+
+  <script>
+    const demo = document.getElementById('demo');
+    const meter = document.getElementById('meter');
+
+    function measure() {
+      const scrollW = document.documentElement.scrollWidth;
+      const clientW = document.documentElement.clientWidth;
+      const hasOverflow = scrollW > clientW;
+      meter.className = `meter ${hasOverflow ? 'overflow' : 'ok'}`;
+      meter.textContent = `mode=${demo.classList.contains('broken') ? '1fr 1fr' : 'minmax(0, 1fr)'} | scrollWidth=${scrollW}px | clientWidth=${clientW}px | horizontalOverflow=${hasOverflow}`;
+    }
+
+    document.getElementById('btn-broken').addEventListener('click', () => {
+      demo.className = 'grid-demo broken';
+      requestAnimationFrame(measure);
+    });
+    document.getElementById('btn-fixed').addEventListener('click', () => {
+      demo.className = 'grid-demo fixed';
+      requestAnimationFrame(measure);
+    });
+    window.addEventListener('resize', measure);
+    measure();
+  </script>
+</body>
+</html>

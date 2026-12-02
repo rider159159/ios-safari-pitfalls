@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>V1 Repro — sticky inside fixed overlay (iOS 26)</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, sans-serif; line-height: 1.5; }
+    .controls { position: sticky; top: 0; z-index: 5; background: #111; color: #fff; padding: 0.75rem 1rem; display: flex; gap: 0.5rem; flex-wrap: wrap; }
+    button { font-size: 16px; padding: 0.45rem 0.75rem; border-radius: 6px; border: 1px solid #555; cursor: pointer; }
+    .spacer { padding: 1rem; }
+    .row { padding: 1rem; margin: 0.75rem 0; background: #f3f4f6; border-radius: 8px; }
+    .backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 50;
+      background: rgba(0, 0, 0, 0.55);
+      display: none;
+      align-items: flex-end;
+      justify-content: center;
+    }
+    .backdrop.open { display: flex; }
+    .sheet {
+      width: 100%;
+      max-width: 560px;
+      height: 85dvh;
+      background: #fff;
+      border-radius: 14px 14px 0 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .sheet-header {
+      top: 0;
+      z-index: 10;
+      background: #dc2626;
+      color: #fff;
+      padding: 0.9rem 1rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-shrink: 0;
+    }
+    .sheet-header.mode-sticky { position: sticky; }
+    .sheet-header.mode-relative { position: relative; background: #15803d; }
+    .sheet-body { flex: 1; overflow-y: auto; padding: 1rem; }
+    pre { background: #111827; color: #e5e7eb; padding: 0.75rem; border-radius: 8px; font-size: 12px; overflow-x: auto; }
+  </style>
+</head>
+<body>
+  <div class="controls">
+    <button id="open-sticky">Open Broken (sticky)</button>
+    <button id="open-relative">Open Fixed (relative)</button>
+    <button id="jump-deep">Scroll Deep (2500px)</button>
+    <a href="./index.html" style="color:#93c5fd;align-self:center;margin-left:auto;">&larr; Lab Index</a>
+  </div>
+
+  <div class="spacer">
+    <p><strong>Steps (iOS 26 real device):</strong> Tap <em>Scroll Deep (2500px)</em>, then tap <em>Open Broken (sticky)</em>. On iOS 26, the red header can fail to paint even though tapping its top-right corner still closes the modal—and the DOM probe below still reports normal coordinates.</p>
+    <div id="feed"></div>
+  </div>
+
+  <div class="backdrop" id="backdrop" role="dialog" aria-modal="true">
+    <div class="sheet">
+      <header class="sheet-header mode-sticky" id="header">
+        <span id="header-label">Sticky Header (Broken on iOS 26)</span>
+        <button id="close-btn" type="button">Close &times;</button>
+      </header>
+      <div class="sheet-body">
+        <p><strong>DOM Geometry Probe (why automated DOM checks miss V1):</strong></p>
+        <pre id="geom-log">Waiting...</pre>
+        <div id="sheet-items"></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const feed = document.getElementById('feed');
+    for (let i = 1; i <= 60; i += 1) {
+      const div = document.createElement('div');
+      div.className = 'row';
+      div.textContent = `Background feed item #${i} — scroll deep before opening the modal.`;
+      feed.appendChild(div);
+    }
+    const sheetItems = document.getElementById('sheet-items');
+    for (let i = 1; i <= 30; i += 1) {
+      const p = document.createElement('p');
+      p.textContent = `Modal content paragraph #${i}. Notice the inner body scrolls—not the outer fixed wrapper.`;
+      sheetItems.appendChild(p);
+    }
+
+    const backdrop = document.getElementById('backdrop');
+    const header = document.getElementById('header');
+    const headerLabel = document.getElementById('header-label');
+    const geomLog = document.getElementById('geom-log');
+
+    function openModal(mode) {
+      header.className = `sheet-header mode-${mode}`;
+      headerLabel.textContent = mode === 'sticky'
+        ? 'position: sticky (May fail to paint on iOS 26)'
+        : 'position: relative (Safe fix)';
+      backdrop.classList.add('open');
+
+      requestAnimationFrame(() => {
+        const rect = header.getBoundingClientRect();
+        const hit = document.elementFromPoint(rect.left + 20, rect.top + 10);
+        geomLog.textContent = JSON.stringify({
+          mode,
+          backgroundScrollY: Math.round(window.scrollY),
+          headerRect: { top: Math.round(rect.top), height: Math.round(rect.height), width: Math.round(rect.width) },
+          elementFromPointHit: hit ? `${hit.tagName.toLowerCase()}#${hit.id || hit.className}` : null,
+          note: 'Both rect and elementFromPoint report visible even when iOS 26 fails to paint the layer.',
+        }, null, 2);
+      });
+    }
+
+    document.getElementById('open-sticky').addEventListener('click', () => openModal('sticky'));
+    document.getElementById('open-relative').addEventListener('click', () => openModal('relative'));
+    document.getElementById('close-btn').addEventListener('click', () => backdrop.classList.remove('open'));
+    document.getElementById('jump-deep').addEventListener('click', () => window.scrollTo({ top: 2500, behavior: 'instant' }));
+  </script>
+</body>
+</html>
