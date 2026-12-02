@@ -154,6 +154,7 @@ function maskSource(src, { js, lineComments, jsx = false }) {
   };
 
   const templateStack = [];
+  const regexes = [];
   let braceDepth = 0;
   let last = -1; // last significant character outside comments
   let i = 0;
@@ -197,6 +198,7 @@ function maskSource(src, { js, lineComments, jsx = false }) {
         last = i;
         i += 1;
       } else {
+        regexes.push({ index: i, text: src.slice(i, end) });
         blank(code, i, end);
         last = i;
         i = end;
@@ -208,13 +210,15 @@ function maskSource(src, { js, lineComments, jsx = false }) {
       i += 1;
     }
   }
-  return { masked: masked.join(''), code: code.join('') };
+  return { masked: masked.join(''), code: code.join(''), regexes };
 }
 
 const toBlank = (text) => text.replace(/[^\n]/g, ' ');
 
-/** Blanks top-level Vue blocks other than template/script/style (docs, i18n, ...), in one forward pass. */
+/** Blanks top-level Vue blocks other than template/script/style (docs, i18n, ...), including single-line blocks. */
 function blankVueCustomBlocks(source) {
+  // Only run on actual SFCs that declare at least one standard Vue block; bare HTML snippets have no custom blocks.
+  if (!/^<(?:template|script|style)\b/im.test(source)) return source;
   const openRe = /^<([a-z][\w-]*)\b[^>]*>/gim;
   const unclosed = new Set();
   let out = '';
@@ -223,36 +227,51 @@ function blankVueCustomBlocks(source) {
   while ((m = openRe.exec(source)) !== null) {
     const tag = m[1].toLowerCase();
     if (unclosed.has(tag)) continue;
-    const close = source.indexOf(`\n</${m[1]}`, m.index + m[0].length - 1);
+    const afterOpen = m.index + m[0].length;
+    const closeTag = `</${m[1]}`;
+    let close = source.indexOf(`\n${closeTag}`, afterOpen - 1);
+    let endOfClose = close === -1 ? -1 : source.indexOf('>', close + 1);
     if (close === -1) {
+      const lineEnd = source.indexOf('\n', afterOpen);
+      const sameLineClose = source.indexOf(closeTag, afterOpen);
+      if (sameLineClose !== -1 && (lineEnd === -1 || sameLineClose < lineEnd)) {
+        close = sameLineClose;
+        endOfClose = source.indexOf('>', sameLineClose);
+      }
+    }
+    if (close === -1 || endOfClose === -1) {
       unclosed.add(tag);
       continue;
     }
     if (!/^(?:template|script|style)$/.test(tag)) {
-      out += source.slice(pos, m.index) + toBlank(source.slice(m.index, close));
-      pos = close;
+      out += source.slice(pos, m.index) + toBlank(source.slice(m.index, endOfClose + 1));
+      pos = endOfClose + 1;
     }
-    openRe.lastIndex = close + 1;
+    openRe.lastIndex = endOfClose + 1;
   }
   return out + source.slice(pos);
 }
 
 /**
  * Splits a file into the views the rules need:
- * - masked: full file, comments (and Vue custom blocks such as <docs>) blanked
- * - code:   JS/TS only, with strings/regex blanked too (bracket-safe)
- * - styles: CSS only
- * - markup: tags only
+ * - masked:       full file, comments (and Vue custom blocks such as <docs>) blanked
+ * - scriptMasked: JS/TS blocks only (strings kept, comments blanked; markup/styles blanked)
+ * - code:         JS/TS only, with strings/regex blanked too (bracket-safe)
+ * - styles:       CSS only
+ * - markup:       tags only
+ * - regexes:      real JS regex literals with file-relative offsets
  */
 function analyzeSource(content, ext) {
   if (!HTML_TEMPLATE_EXTS.has(ext)) {
     const js = JS_LIKE_EXTS.has(ext);
-    const { masked, code } = maskSource(content, { js, lineComments: js || ext !== '.css', jsx: ext === '.jsx' || ext === '.tsx' });
+    const { masked, code, regexes } = maskSource(content, { js, lineComments: js || ext !== '.css', jsx: ext === '.jsx' || ext === '.tsx' });
     return {
       masked,
+      scriptMasked: js ? masked : '',
       code: js ? code : '',
       styles: js ? '' : masked,
       markup: ext === '.jsx' || ext === '.tsx' ? masked : '',
+      regexes: js ? regexes : [],
     };
   }
 
@@ -262,12 +281,15 @@ function analyzeSource(content, ext) {
   }
 
   let masked = '';
+  let scriptMasked = '';
   let code = '';
   let styles = '';
   let markup = '';
+  const regexes = [];
   let pos = 0;
-  const push = (text, { asMasked = text, asCode = toBlank(text), asStyles = toBlank(text), asMarkup = toBlank(text) } = {}) => {
+  const push = (text, { asMasked = text, asScript = toBlank(text), asCode = toBlank(text), asStyles = toBlank(text), asMarkup = toBlank(text) } = {}) => {
     masked += asMasked;
+    scriptMasked += asScript;
     code += asCode;
     styles += asStyles;
     markup += asMarkup;
@@ -275,7 +297,8 @@ function analyzeSource(content, ext) {
   const frontmatter = ext === '.astro' ? /^---\r?\n[\s\S]*?\n---/.exec(source) : null;
   if (frontmatter) {
     const view = maskSource(frontmatter[0], { js: true, lineComments: true });
-    push(frontmatter[0], { asMasked: view.masked, asCode: view.code });
+    for (const r of view.regexes) regexes.push({ index: r.index, text: r.text });
+    push(frontmatter[0], { asMasked: view.masked, asScript: view.masked, asCode: view.code });
     pos = frontmatter[0].length;
   }
   const blockRe = /(<(script|style)\b[^>]*>)([\s\S]*?)(<\/\2\s*>)/gi;
@@ -288,13 +311,17 @@ function analyzeSource(content, ext) {
     const js = tag.toLowerCase() === 'script';
     const view = maskSource(body, { js, lineComments: js || /lang\s*=\s*["'](?:scss|sass|less)["']/i.test(open) });
     push(open);
-    push(body, js ? { asMasked: view.masked, asCode: view.code } : { asMasked: view.masked, asStyles: view.masked });
+    const bodyOffset = masked.length;
+    if (js) {
+      for (const r of view.regexes) regexes.push({ index: bodyOffset + r.index, text: r.text });
+    }
+    push(body, js ? { asMasked: view.masked, asScript: view.masked, asCode: view.code } : { asMasked: view.masked, asStyles: view.masked });
     push(close);
     pos = m.index + whole.length;
   }
   const rest = source.slice(pos);
   push(rest, { asMarkup: rest });
-  return { masked, code, styles, markup };
+  return { masked, scriptMasked, code, styles, markup, regexes };
 }
 
 export function maskComments(content, ext) {
@@ -361,11 +388,29 @@ function findParamListStart(code, end) {
   return -1;
 }
 
+function matchAngleBack(code, closeIdx) {
+  let depth = 0;
+  for (let i = closeIdx; i >= 0 && closeIdx - i < 300; i -= 1) {
+    const ch = code[i];
+    if (ch === '>' && code[i - 1] === '=') {
+      i -= 1;
+    } else if (ch === '>') {
+      depth += 1;
+    } else if (ch === '<') {
+      depth -= 1;
+      if (depth === 0) return i;
+    } else if (ch === ';') {
+      return -1;
+    }
+  }
+  return -1;
+}
+
 /** Moves left from a parameter list over a generic list, name, and `async`/`function` keywords. */
 function headerStartFrom(code, paramsStart) {
   let i = skipSpaceBack(code, paramsStart - 1);
   if (code[i] === '>' && code[i - 1] !== '=') {
-    const open = code.lastIndexOf('<', i);
+    const open = matchAngleBack(code, i);
     if (open !== -1) i = skipSpaceBack(code, open - 1);
   }
   let start = paramsStart;
@@ -386,7 +431,14 @@ function functionFromArrow(code, arrowIdx, bodyStart) {
   const end = skipSpaceBack(code, arrowIdx - 1);
   const params = findParamListStart(code, end);
   let start = params === -1 ? wordEndingAt(code, end).start : params;
-  const before = skipSpaceBack(code, start - 1);
+  let before = skipSpaceBack(code, start - 1);
+  if (params !== -1 && code[before] === '>' && code[before - 1] !== '=') {
+    const open = matchAngleBack(code, before);
+    if (open !== -1) {
+      start = open;
+      before = skipSpaceBack(code, start - 1);
+    }
+  }
   const { word, start: wordStart } = wordEndingAt(code, before);
   if (word === 'async') start = wordStart;
   return { bodyStart, headerStart: start };
@@ -439,7 +491,17 @@ function enclosingFunction(code, idx) {
 }
 
 /** Is idx still inside the expression being awaited (so it runs before the await suspends)? */
-function isInsideAwaitOperand(code, operandStart, idx) {
+function isInsideAwaitOperand(code, awaitStart, operandStart, idx) {
+  // For `for await (const x of stream) { ... }`, anything after the closing `)` of the header runs after awaiting.
+  const prevWord = wordEndingAt(code, skipSpaceBack(code, awaitStart - 1)).word;
+  if (prevWord === 'for') {
+    let open = operandStart;
+    while (open < idx && /\s/.test(code[open])) open += 1;
+    if (code[open] === '(') {
+      const close = findMatchingParen(code, open);
+      if (close !== -1 && idx > close) return false;
+    }
+  }
   let depth = 0;
   for (let i = operandStart; i < idx; i += 1) {
     const ch = code[i];
@@ -461,7 +523,7 @@ function hasAwaitAtLevel(code, fn, from, to, isCounted) {
   awaitRe.lastIndex = from;
   let m;
   while ((m = awaitRe.exec(code)) !== null && m.index < to) {
-    if (!isCounted(m.index + m[0].length)) continue;
+    if (!isCounted(m.index, m.index + m[0].length)) continue;
     const owner = enclosingFunction(code, m.index);
     if (owner && fn && owner.bodyStart === fn.bodyStart) return true;
   }
@@ -530,7 +592,7 @@ function findAsyncActivationTraps(masked, code, lines, file) {
       if (!fn) break;
       const at = probe;
       if (hop === 0 && hasAwaitAtLevel(code, fn, open, close, () => true)) reason = 'await';
-      else if (hasAwaitAtLevel(code, fn, fn.bodyStart, at, (operand) => !isInsideAwaitOperand(code, operand, at))) reason = 'await';
+      else if (hasAwaitAtLevel(code, fn, fn.bodyStart, at, (awaitStart, operand) => !isInsideAwaitOperand(code, awaitStart, operand, at))) reason = 'await';
       if (reason) break;
       const receiver = receivingCall(code, fn.headerStart);
       if (receiver && receiver.isMethod && PROMISE_CALLBACKS.has(receiver.name)) reason = 'then';
@@ -557,16 +619,16 @@ function findAsyncActivationTraps(masked, code, lines, file) {
 }
 
 /**
- * V5. A plain search for "(?<=" / "(?<!" is deliberate: minified bundles put regexes right after
- * `return` or `=>`, where matching a whole regex literal misses them. Named groups "(?<name>" do not match.
+ * V5.
+ * - In built JS bundles, scan directly for "(?<=" / "(?<!" (catches minified `return/(?<=a)/`, `=>/(?<=a)/`).
+ * - In source files, inspect actual JS regex literals extracted by maskSource PLUS `new RegExp(...)`
+ *   so plain HTML/JSX prose or UI documentation strings mentioning `(?<=` do not false-positive.
  */
-function findLookbehindTraps(masked, lines, file, built) {
+function findLookbehindTraps(scriptMasked, regexes, lines, file, built) {
   const findings = [];
-  const re = /\(\?<[=!]/g;
-  let m;
-  while ((m = re.exec(masked)) !== null) {
-    const line = indexToLine(masked, m.index);
-    if (isSuppressedAtLine(lines, line)) continue;
+  const pushHit = (index) => {
+    const line = indexToLine(scriptMasked, index);
+    if (isSuppressedAtLine(lines, line)) return;
     findings.push(makeFinding({
       id: 'V5',
       severity: 'error',
@@ -576,7 +638,21 @@ function findLookbehindTraps(masked, lines, file, built) {
       message: 'Regex lookbehind ((?<= / (?<!) throws SyntaxError on Safari <= 16.3 (at parse time when it is a regex literal).',
       fix: 'Rewrite using capturing groups or string operations if Safari <= 16.3 is in scope, or confirm Safari 16.4+ baseline (--min-safari 16.4).',
     }));
+  };
+
+  if (built) {
+    const re = /\(\?<[=!]/g;
+    let m;
+    while ((m = re.exec(scriptMasked)) !== null) pushHit(m.index);
+    return findings;
   }
+
+  for (const r of regexes) {
+    if (/\(\?<[=!]/.test(r.text)) pushHit(r.index);
+  }
+  const regExpCtorRe = /\b(?:new\s+)?RegExp\s*\(\s*(['"`])(?:\\.|(?!\1)[^\\\n]){0,200}\(\?<[=!]/g;
+  let m;
+  while ((m = regExpCtorRe.exec(scriptMasked)) !== null) pushHit(m.index);
   return findings;
 }
 
@@ -665,9 +741,10 @@ function readCssDeclarations(css) {
   for (let i = 0; i < css.length; i += 1) {
     const ch = css[i];
     if (ch === '"' || ch === "'") {
-      const close = css.indexOf(ch, i + 1);
-      if (close === -1) break;
-      i = close;
+      let j = i + 1;
+      while (j < css.length && css[j] !== ch) j += css[j] === '\\' ? 2 : 1;
+      if (j >= css.length) break;
+      i = j;
     } else if (ch === '#' && css[i + 1] === '{') {
       const close = css.indexOf('}', i);
       if (close === -1) break;
@@ -696,11 +773,11 @@ function readCssDeclarations(css) {
   return declarations;
 }
 
-/** Does selector describe something inside ancestor (descendant, child, or BEM-style part)? */
+/** Does selector describe something inside ancestor (descendant, child, or BEM __ element)? */
 function isSelectorInside(selector, ancestor) {
   for (let at = selector.indexOf(ancestor); at !== -1; at = selector.indexOf(ancestor, at + 1)) {
     if (at > 0 && selector[at - 1] !== ' ') continue;
-    if (/^(?: (?![+~])|>|__|-(?!-))/.test(selector.slice(at + ancestor.length))) return true;
+    if (/^(?: (?![+~])|>|__)/.test(selector.slice(at + ancestor.length))) return true;
   }
   return false;
 }
@@ -739,7 +816,7 @@ function readElements(markup, declarations) {
 
   const elements = [];
   const stack = [];
-  const tagRe = /<(\/?)([A-Za-z][\w.-]*)((?:"[^"]*"|'[^']*'|\{(?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*\}|[^'"{}>])*?)(\/?)>/g;
+  const tagRe = /<(\/?)([A-Za-z][\w.-]*)(?:<[^<>]{1,80}>)?((?:"[^"]*"|'[^']*'|\{(?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*\}|[^'"{}>])*?)(\/?)>/g;
   let m;
   while ((m = tagRe.exec(markup)) !== null) {
     const [, closing, name, attrs, selfClosing] = m;
@@ -823,8 +900,10 @@ export function scanContent(content, filePath, options = {}) {
 
   const ext = path.extname(filePath).toLowerCase();
   const lines = content.split('\n');
-  const views = built ? { masked: content, code: '', styles: '', markup: '' } : analyzeSource(content, ext);
-  const { masked, code } = views;
+  const views = built
+    ? { masked: content, scriptMasked: content, code: '', styles: '', markup: '', regexes: [] }
+    : analyzeSource(content, ext);
+  const { masked, scriptMasked, code, regexes } = views;
   const findings = [];
 
   const checkLegacy163 = minSafariVersion < 1604;
@@ -851,12 +930,12 @@ export function scanContent(content, filePath, options = {}) {
 
   // V5: Regex lookbehind in JS/TS or built JS
   if (checkLegacy163 && (JS_LIKE_EXTS.has(ext) || (built && ['.js', '.mjs', '.cjs'].includes(ext)))) {
-    findings.push(...findLookbehindTraps(masked, lines, filePath, built));
+    findings.push(...findLookbehindTraps(scriptMasked, regexes, lines, filePath, built));
   }
 
   // W3: Unpadded new Date('2026-3-5') in BOTH source JS/TS and built JS bundles
   if (checkUnpaddedDate && (JS_LIKE_EXTS.has(ext) || (built && ['.js', '.mjs', '.cjs'].includes(ext)))) {
-    findings.push(...findUnpaddedDateTraps(masked, lines, filePath, built));
+    findings.push(...findUnpaddedDateTraps(scriptMasked, lines, filePath, built));
   }
 
   if (built) {
@@ -881,13 +960,13 @@ export function scanContent(content, filePath, options = {}) {
     }));
   }
 
-  // V3: UA parsing matching OS X_Y without Version/ check
-  if (JS_LIKE_EXTS.has(ext)) {
+  // V3: UA parsing matching OS X_Y without Version/ check (script blocks only)
+  if (JS_LIKE_EXTS.has(ext) && scriptMasked) {
     const uaOsRe = /(?:CPU\s*(?:\(\?:)?iPhone\s*\)?\s*OS|\\bOS\s+|OS\s*\(\\d\+\)_|OS\s+\(\\d\+\)_)/g;
-    if (!/Version\\?\//.test(masked)) {
+    if (!/Version\\?\//.test(scriptMasked)) {
       let m;
-      while ((m = uaOsRe.exec(masked)) !== null) {
-        const line = indexToLine(masked, m.index);
+      while ((m = uaOsRe.exec(scriptMasked)) !== null) {
+        const line = indexToLine(scriptMasked, m.index);
         if (isSuppressedAtLine(lines, line)) continue;
         findings.push(makeFinding({
           id: 'V3',
@@ -919,16 +998,16 @@ export function scanContent(content, filePath, options = {}) {
     }
   }
 
-  if (JS_LIKE_EXTS.has(ext) && /\bvisualViewport\b/.test(masked)) {
-    const aliasMatch = masked.match(/\b(?:const|let|var)\s+(\w+)\s*=\s*(?:window\.)?visualViewport\b/);
+  if (JS_LIKE_EXTS.has(ext) && /\bvisualViewport\b/.test(scriptMasked)) {
+    const aliasMatch = scriptMasked.match(/\b(?:const|let|var)\s+(\w+)\s*=\s*(?:window\.)?visualViewport\b/);
     const vvIdent = aliasMatch ? `(?:visualViewport|${aliasMatch[1]})` : 'visualViewport';
     const vvResizeRe = new RegExp(`\\b${vvIdent}[?!]?\\.addEventListener\\s*\\(\\s*['"]resize['"]`, 'g');
     const vvScrollRe = new RegExp(`\\b${vvIdent}[?!]?\\.(?:addEventListener\\s*\\(\\s*['"]scroll['"]|onscroll\\b)`);
-    const hasVvScroll = vvScrollRe.test(masked) || /for\s*\([^)]*['"]scroll['"][^)]*\)/.test(masked);
+    const hasVvScroll = vvScrollRe.test(scriptMasked) || /for\s*\([^)]*['"]scroll['"][^)]*\)/.test(scriptMasked);
     if (!hasVvScroll) {
       let m;
-      while ((m = vvResizeRe.exec(masked)) !== null) {
-        const line = indexToLine(masked, m.index);
+      while ((m = vvResizeRe.exec(scriptMasked)) !== null) {
+        const line = indexToLine(scriptMasked, m.index);
         if (isSuppressedAtLine(lines, line)) continue;
         findings.push(makeFinding({
           id: 'W1',
@@ -942,26 +1021,27 @@ export function scanContent(content, filePath, options = {}) {
     }
   }
 
-  // W2: iPhone + iPad UA check (any order, regex or .includes) missing maxTouchPoints
-  if (JS_LIKE_EXTS.has(ext) && /iphone/i.test(masked) && /ipad/i.test(masked) && !/\bmaxTouchPoints\b/.test(masked)) {
-    const iosRegexRe = /\/[^/\n]*(?:iphone[^/\n]*ipad|ipad[^/\n]*iphone)[^/\n]*\//gi;
-    let m;
-    while ((m = iosRegexRe.exec(masked)) !== null) {
-      const line = indexToLine(masked, m.index);
-      if (isSuppressedAtLine(lines, line)) continue;
-      findings.push(makeFinding({
-        id: 'W2',
-        severity: 'warn',
-        file: filePath,
-        line,
-        message: 'iOS UA regex matches iPhone/iPad without checking maxTouchPoints; iPadOS 13+ desktop mode reports Macintosh.',
-        fix: 'Include (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1) so iPadOS traffic and telemetry are not missed.',
-      }));
+  // W2: iPhone + iPad UA check (real JS regex literals or .includes) missing maxTouchPoints
+  if (JS_LIKE_EXTS.has(ext) && /iphone/i.test(scriptMasked) && /ipad/i.test(scriptMasked) && !/\bmaxTouchPoints\b/.test(scriptMasked)) {
+    for (const r of regexes) {
+      if (/iphone/i.test(r.text) && /ipad/i.test(r.text)) {
+        const line = indexToLine(scriptMasked, r.index);
+        if (isSuppressedAtLine(lines, line)) continue;
+        findings.push(makeFinding({
+          id: 'W2',
+          severity: 'warn',
+          file: filePath,
+          line,
+          message: 'iOS UA regex matches iPhone/iPad without checking maxTouchPoints; iPadOS 13+ desktop mode reports Macintosh.',
+          fix: 'Include (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1) so iPadOS traffic and telemetry are not missed.',
+        }));
+      }
     }
     const includesIphoneRe = /\.(?:includes|indexOf)\s*\(\s*['"]iPhone['"]\s*\)/gi;
-    if (/\.(?:includes|indexOf)\s*\(\s*['"]iPad['"]\s*\)/i.test(masked)) {
-      while ((m = includesIphoneRe.exec(masked)) !== null) {
-        const line = indexToLine(masked, m.index);
+    if (/\.(?:includes|indexOf)\s*\(\s*['"]iPad['"]\s*\)/i.test(scriptMasked)) {
+      let m;
+      while ((m = includesIphoneRe.exec(scriptMasked)) !== null) {
+        const line = indexToLine(scriptMasked, m.index);
         if (isSuppressedAtLine(lines, line)) continue;
         findings.push(makeFinding({
           id: 'W2',
@@ -977,18 +1057,18 @@ export function scanContent(content, filePath, options = {}) {
 
   // W4: Broken window.open(..., 'noopener'|'noreferrer') handle + async user activation traps
   if (JS_LIKE_EXTS.has(ext)) {
-    findings.push(...findAsyncActivationTraps(masked, code, lines, filePath));
+    findings.push(...findAsyncActivationTraps(scriptMasked, code, lines, filePath));
   }
 
   // W6: document.cookie with >7d max-age, dynamic max-age/expires, or cookie-builder variable (excluding cookie deletions like 1970 / max-age=0)
-  if (JS_LIKE_EXTS.has(ext) && masked.includes('document.cookie')) {
+  if (JS_LIKE_EXTS.has(ext) && scriptMasked.includes('document.cookie')) {
     const cookieAssignRe = /\bdocument\.cookie\s*=\s*([^\n]+)/g;
     let m;
-    while ((m = cookieAssignRe.exec(masked)) !== null) {
+    while ((m = cookieAssignRe.exec(scriptMasked)) !== null) {
       const rhs = m[1].trim();
       if (isCookieDeletion(rhs)) continue;
 
-      const line = indexToLine(masked, m.index);
+      const line = indexToLine(scriptMasked, m.index);
       if (isSuppressedAtLine(lines, line)) continue;
 
       const maxAgeLit = rhs.match(/\bmax-age\s*=\s*(\d+)/i);
@@ -1023,7 +1103,7 @@ export function scanContent(content, filePath, options = {}) {
       const varMatch = rhs.match(/^(\w+)\b/);
       if (varMatch) {
         const varName = varMatch[1];
-        const lookback = masked.slice(Math.max(0, m.index - 600), m.index);
+        const lookback = scriptMasked.slice(Math.max(0, m.index - 600), m.index);
         const varBuilderRe = new RegExp(`\\b${varName}\\s*(?:\\+=|=)[^\\n]{0,220}(?:\\bexpires\\s*=|\\bmax-age\\s*=)`, 'i');
         const builderMatch = lookback.match(varBuilderRe);
         if (builderMatch && !isCookieDeletion(builderMatch[0])) {
@@ -1054,20 +1134,20 @@ export function scanContent(content, filePath, options = {}) {
     }));
   }
 
-  // M2: window.addEventListener('resize', ...) inspecting callback body (not masked by unrelated file-level innerWidth)
-  if (JS_LIKE_EXTS.has(ext) && masked.includes('resize')) {
+  // M2: window.addEventListener('resize', ...) inspecting callback body (script blocks only)
+  if (JS_LIKE_EXTS.has(ext) && scriptMasked.includes('resize')) {
     const resizeCallRe = /\bwindow\.addEventListener\s*\(\s*['"]resize['"]\s*,/g;
     let m;
-    while ((m = resizeCallRe.exec(masked)) !== null) {
-      const openParen = masked.indexOf('(', m.index);
-      const closeParen = openParen !== -1 ? findMatchingParen(masked, openParen) : -1;
-      const callSlice = closeParen !== -1 ? masked.slice(openParen, closeParen + 1) : masked.slice(m.index, m.index + 200);
+    while ((m = resizeCallRe.exec(scriptMasked)) !== null) {
+      const openParen = scriptMasked.indexOf('(', m.index);
+      const closeParen = openParen !== -1 ? findMatchingParen(scriptMasked, openParen) : -1;
+      const callSlice = closeParen !== -1 ? scriptMasked.slice(openParen, closeParen + 1) : scriptMasked.slice(m.index, m.index + 200);
       const isInlineCallback = /=>|\bfunction\b/.test(callSlice);
       const guarded = isInlineCallback
         ? /\b(?:innerWidth|clientWidth|matchMedia|visualViewport)\b/.test(callSlice)
-        : /\b(?:innerWidth|clientWidth|matchMedia|visualViewport)\b/.test(masked);
+        : /\b(?:innerWidth|clientWidth|matchMedia|visualViewport)\b/.test(scriptMasked);
       if (guarded) continue;
-      const line = indexToLine(masked, m.index);
+      const line = indexToLine(scriptMasked, m.index);
       if (isSuppressedAtLine(lines, line)) continue;
       findings.push(makeFinding({
         id: 'M2',
@@ -1151,11 +1231,11 @@ export function scanContent(content, filePath, options = {}) {
     }
   }
 
-  if (JS_LIKE_EXTS.has(ext) && masked.includes('unload')) {
+  if (JS_LIKE_EXTS.has(ext) && scriptMasked.includes('unload')) {
     const unloadRe = /\baddEventListener\s*\(\s*['"]unload['"]/g;
     let m;
-    while ((m = unloadRe.exec(masked)) !== null) {
-      const line = indexToLine(masked, m.index);
+    while ((m = unloadRe.exec(scriptMasked)) !== null) {
+      const line = indexToLine(scriptMasked, m.index);
       if (isSuppressedAtLine(lines, line)) continue;
       findings.push(makeFinding({
         id: 'M5',
@@ -1268,6 +1348,7 @@ export async function checkUrlReferrerPolicy(rawUrl, { env = process.env, fetchI
     });
     const location = res.status >= 300 && res.status < 400 ? res.headers.get('location') : null;
     if (!location) break;
+    await res.body?.cancel?.().catch(() => {});
     if (hop >= 5) throw new Error(`Too many redirects for --check-url "${rawUrl}".`);
     parsed = new URL(location, parsed);
   }
@@ -1290,17 +1371,28 @@ export async function checkUrlReferrerPolicy(rawUrl, { env = process.env, fetchI
       'origin-when-cross-origin', 'strict-origin-when-cross-origin', 'unsafe-url',
     ]);
     const normalized = policy.toLowerCase().split(',').map((p) => p.trim()).filter((p) => known.has(p)).pop();
-    // origin-when-cross-origin still sends the full URL on same-origin requests, so it is not listed.
-    const restrictive = new Set(['no-referrer', 'origin', 'strict-origin']);
-    if (restrictive.has(normalized)) {
+    if (!normalized) {
       findings.push(makeFinding({
         id: 'V2',
-        severity: 'warn',
+        severity: 'error',
         file: parsed.toString(),
         line: 0,
-        message: `Referrer-Policy is "${policy.trim()}", which strips the path (or the whole Referer) from same-origin requests (verify this does not break Referer-based security checks).`,
-        fix: 'Use "strict-origin-when-cross-origin" if same-origin API requests require full-path Referer.',
+        message: `HTTP Referrer-Policy "${policy.trim()}" has no recognized policy token; browsers ignore invalid headers, so WebKit 26.x can still inherit the previous page's policy.`,
+        fix: 'Send a valid policy such as "Referrer-Policy: strict-origin-when-cross-origin" on HTML document responses.',
       }));
+    } else {
+      // origin-when-cross-origin still sends the full URL on same-origin requests, so it is not listed.
+      const restrictive = new Set(['no-referrer', 'origin', 'strict-origin']);
+      if (restrictive.has(normalized)) {
+        findings.push(makeFinding({
+          id: 'V2',
+          severity: 'warn',
+          file: parsed.toString(),
+          line: 0,
+          message: `Referrer-Policy is "${policy.trim()}", which strips the path (or the whole Referer) from same-origin requests (verify this does not break Referer-based security checks).`,
+          fix: 'Use "strict-origin-when-cross-origin" if same-origin API requests require full-path Referer.',
+        }));
+      }
     }
   }
   return { url: parsed.toString(), status: res.status, referrerPolicy: policy, findings };
