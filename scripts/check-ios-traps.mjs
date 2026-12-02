@@ -26,8 +26,7 @@ const JS_LIKE_EXTS = new Set(['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.vu
 const MARKUP_EXTS = new Set(['.html', '.htm', '.vue', '.svelte', '.astro', '.jsx', '.tsx']);
 
 const DEFAULT_IGNORE_DIRS = new Set([
-  '.git', 'node_modules', 'dist', 'build', '.nuxt', '.output', '.next',
-  '.svelte-kit', 'coverage', 'vendor', '.turbo', '.cache', 'target', 'repro',
+  'node_modules', 'dist', 'build', 'coverage', 'vendor', 'target', 'repro',
 ]);
 
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
@@ -38,6 +37,24 @@ export function parseSafariVersion(raw) {
     throw new Error(`Invalid --min-safari version "${raw}". Expected format like "16.3" or "16.4".`);
   }
   return Number(match[1]) * 100 + Number(match[2] || 0);
+}
+
+/**
+ * Reference V3 parser exported for verification:
+ * Gates on iOS/iPadOS first so Android WebView (Version/4.0) and macOS Safari are never misclassified.
+ */
+export function parseIosMajorMinor(ua, isIpadDesktop = false) {
+  const str = String(ua || '');
+  const isIosUa = /\b(?:iPhone|iPad|iPod)\b/.test(str);
+  const isIpadDesktopUa = Boolean(isIpadDesktop && /\bMacintosh\b/.test(str));
+  if (!isIosUa && !isIpadDesktopUa) return null;
+
+  const safariVer = str.match(/\bVersion\/(\d+\.\d+)/);
+  if (safariVer && /Safari\//.test(str) && !/(CriOS|FxiOS|EdgiOS|OPiOS)/.test(str)) {
+    return safariVer[1];
+  }
+  const osVer = str.match(/\bOS (\d+)_(\d+)/);
+  return osVer ? `${osVer[1]}.${osVer[2]}` : null;
 }
 
 export function isHostAllowed(hostname, env = process.env) {
@@ -81,18 +98,15 @@ function isSuppressedAtLine(lines, lineNum) {
 }
 
 /**
- * Replaces comments with spaces (preserving newlines and string offsets) so regex
- * scans do not fire on commented-out notes while keeping line numbers exact.
+ * Replaces comments with spaces (preserving newlines and offsets) so regex scans
+ * do not fire on commented-out prose while keeping line numbers exact.
  */
 function maskComments(content, ext) {
   let out = content;
-  // HTML comments
   if (MARKUP_EXTS.has(ext) || ext === '.html' || ext === '.htm') {
     out = out.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\n]/g, ' '));
   }
-  // Block comments /* ... */
   out = out.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '));
-  // Line comments // ... (avoid stripping https:// or http://)
   if (JS_LIKE_EXTS.has(ext) || ext === '.scss' || ext === '.less') {
     out = out.replace(/(^|[^:\\'"`])\/\/[^\n]*/g, (m, prefix) => prefix + ' '.repeat(m.length - prefix.length));
   }
@@ -104,59 +118,134 @@ function makeFinding({ id, severity, file, line, message, fix, built = false }) 
 }
 
 function hasUnwrappedFr(valueStr) {
-  // Strip minmax(0, ...fr...) safe wrappers before checking for bare fr tracks.
   const withoutSafeMinmax = valueStr.replace(/minmax\(\s*0(?:px|%|rem|em)?\s*,\s*[^)]+\)/gi, 'SAFE_TRACK');
   return /(?:^|[\s,_(/])\d*\.?\d+fr(?=$|[\s,_)/;])/i.test(withoutSafeMinmax);
 }
 
+function findMatchingBrace(str, openBraceIdx) {
+  let depth = 0;
+  for (let i = openBraceIdx; i < str.length; i += 1) {
+    const ch = str[i];
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function findMatchingParen(str, openParenIdx) {
+  let depth = 0;
+  for (let i = openParenIdx; i < str.length; i += 1) {
+    const ch = str[i];
+    if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
 /**
- * Scans JS/TS content for async functions/callbacks where `await` appears before
- * `navigator.clipboard.writeText(` or `window.open(`.
+ * Scans JS/TS content for:
+ * 1. Assigned window.open(..., 'noopener') which always returns null per HTML spec.
+ * 2. await before navigator.clipboard.writeText() or window.open() in async functions,
+ *    arrows, or Vue/class method shorthand (excluding nested event handler assignments).
+ * 3. .then(...) callbacks calling window.open() or navigator.clipboard.writeText().
  */
 function findAsyncActivationTraps(masked, lines, file) {
+  if (!masked.includes('window.open') && !masked.includes('clipboard.writeText')) {
+    return [];
+  }
   const findings = [];
-  const asyncHeaderRe = /\basync\s*(?:function\b[^{]*|\([^)]*\)\s*=>|\w+\s*=>)\s*\{/g;
+
+  // 1. Broken pattern: capturing handle of window.open(..., 'noopener')
+  const noopenerAssignRe = /\b(?:const|let|var)\s+\w+\s*=\s*window\.open\s*\([^;\n]{0,200}['"][^'"\n]{0,80}\bnoopener\b[^'"\n]{0,80}['"]\s*\)/g;
+  let nm;
+  while ((nm = noopenerAssignRe.exec(masked)) !== null) {
+    const line = indexToLine(masked, nm.index);
+    if (isSuppressedAtLine(lines, line)) continue;
+    findings.push(makeFinding({
+      id: 'W4',
+      severity: 'error',
+      file,
+      line,
+      message: 'window.open() with "noopener" always returns null per HTML spec; subsequent popup.location navigation will never run.',
+      fix: 'Call const popup = window.open("", "_blank"); without "noopener", then immediately set if (popup) popup.opener = null.',
+    }));
+  }
+
+  // 2. Async blocks (async function, async arrow, async method shorthand)
+  const asyncHeaderRe = /\basync\s+(?:function\b[^{;\n]{0,160}|\w+\s*\([^)\n]{0,160}\)|\([^)\n]{0,160}\)\s*=>|\w+\s*=>)\s*\{/g;
   let match;
   while ((match = asyncHeaderRe.exec(masked)) !== null) {
     const startBrace = match.index + match[0].length - 1;
-    let depth = 0;
-    let endBrace = -1;
-    for (let i = startBrace; i < masked.length; i += 1) {
-      const ch = masked[i];
-      if (ch === '{') depth += 1;
-      else if (ch === '}') {
-        depth -= 1;
-        if (depth === 0) {
-          endBrace = i;
-          break;
-        }
-      }
-    }
+    const endBrace = findMatchingBrace(masked, startBrace);
     if (endBrace === -1) continue;
+
     const body = masked.slice(startBrace + 1, endBrace);
     const awaitMatch = /\bawait\b/.exec(body);
     if (!awaitMatch) continue;
 
+    const afterAwaitOffset = startBrace + 1 + awaitMatch.index + awaitMatch[0].length;
     const afterAwait = body.slice(awaitMatch.index + awaitMatch[0].length);
     const restrictedRe = /\b(?:navigator\.clipboard\.writeText|window\.open)\s*\(/g;
     let callMatch;
     while ((callMatch = restrictedRe.exec(afterAwait)) !== null) {
-      const absIdx = startBrace + 1 + awaitMatch.index + awaitMatch[0].length + callMatch.index;
+      // Skip if this call sits inside a nested event listener/handler registered after await (e.g. btn.onclick = () => window.open(...))
+      const lineStart = afterAwait.lastIndexOf('\n', callMatch.index) + 1;
+      const prefixOnLine = afterAwait.slice(lineStart, callMatch.index);
+      if (/(?:\.on\w+\s*=|addEventListener\s*\([^)]*,)\s*(?:async\s*)?(?:\([^)]*\)|\w+)?\s*(?:=>|function\b)/.test(prefixOnLine)) {
+        continue;
+      }
+
+      const absIdx = afterAwaitOffset + callMatch.index;
       const line = indexToLine(masked, absIdx);
       if (isSuppressedAtLine(lines, line)) continue;
       const api = callMatch[0].includes('clipboard') ? 'navigator.clipboard.writeText()' : 'window.open()';
       findings.push(makeFinding({
-        id: 'W5',
+        id: 'W4',
         severity: 'warn',
         file,
         line,
-        message: `${api} called after await inside async block; Safari/WebKit drops transient user activation across async boundaries.`,
+        message: `${api} called after await inside async block; Safari/WebKit drops user activation once the gesture window expires or on older iOS.`,
         fix: api.includes('clipboard')
           ? 'Call navigator.clipboard.write([new ClipboardItem({ "text/plain": blobPromise })]) synchronously inside the click handler.'
-          : 'Call const popup = window.open("", "_blank", "noopener") synchronously before await, then assign popup.location.href.',
+          : 'Call const popup = window.open("", "_blank"); if (popup) popup.opener = null; synchronously before await, then assign popup.location.href.',
       }));
     }
   }
+
+  // 3. Promise .then(...) invoking window.open or navigator.clipboard.writeText
+  const thenRe = /\.then\s*\(/g;
+  let tm;
+  while ((tm = thenRe.exec(masked)) !== null) {
+    const openParen = tm.index + tm[0].length - 1;
+    const closeParen = findMatchingParen(masked, openParen);
+    if (closeParen === -1) continue;
+    const thenBody = masked.slice(openParen + 1, closeParen);
+    const restrictedRe = /\b(?:navigator\.clipboard\.writeText|window\.open)\s*\(/g;
+    let cm;
+    while ((cm = restrictedRe.exec(thenBody)) !== null) {
+      const absIdx = openParen + 1 + cm.index;
+      const line = indexToLine(masked, absIdx);
+      if (isSuppressedAtLine(lines, line)) continue;
+      const api = cm[0].includes('clipboard') ? 'navigator.clipboard.writeText()' : 'window.open()';
+      findings.push(makeFinding({
+        id: 'W4',
+        severity: 'warn',
+        file,
+        line,
+        message: `${api} called inside .then() callback; Safari/WebKit may drop user activation across async promise chains.`,
+        fix: api.includes('clipboard')
+          ? 'Pass the Promise directly into new ClipboardItem({ "text/plain": blobPromise }) inside a synchronous navigator.clipboard.write() call.'
+          : 'Open const popup = window.open("", "_blank"); if (popup) popup.opener = null; synchronously before the Promise chain, then set popup.location.href.',
+      }));
+    }
+  }
+
   return findings;
 }
 
@@ -165,9 +254,11 @@ function findAsyncActivationTraps(masked, lines, file) {
  * ordinary prose or HTML markup.
  */
 function findLookbehindTraps(masked, lines, file, built) {
+  if (!masked.includes('(?<=') && !masked.includes('(?<!')) {
+    return [];
+  }
   const findings = [];
-  // 1. Regex literal containing (?<= or (?<! on the same line
-  const regexLiteralRe = /(?:^|[=(,:!&|?\[{;\s])\/(?![*/])(?:\\.|[^/\\\n])*\(\?<[=!](?:\\.|[^/\\\n])*\/[dgimsuvy]*/gm;
+  const regexLiteralRe = /(?:^|[=(,:!&|?\[{;\s])\/(?![*/])(?:\\.|[^/\\\n]){0,200}\(\?<[=!](?:\\.|[^/\\\n]){0,200}\/[dgimsuvy]*/gm;
   let m;
   while ((m = regexLiteralRe.exec(masked)) !== null) {
     const line = indexToLine(masked, m.index);
@@ -179,11 +270,10 @@ function findLookbehindTraps(masked, lines, file, built) {
       line,
       built,
       message: 'Regex lookbehind ((?<= / (?<!) causes a parse-time SyntaxError on Safari <= 16.3.',
-      fix: 'Rewrite using capturing groups or string operations if Safari <= 16.3 is in scope, or set --min-safari 16.4.',
+      fix: 'Rewrite using capturing groups or string operations if Safari <= 16.3 is in scope, or confirm Safari 16.4+ baseline (--min-safari 16.4).',
     }));
   }
-  // 2. new RegExp('...(?<=...')
-  const regExpCtorRe = /\bnew\s+RegExp\s*\(\s*(['"`])(?:\\.|(?!\1)[^\\\n])*\(\?<[=!]/g;
+  const regExpCtorRe = /\bnew\s+RegExp\s*\(\s*(['"`])(?:\\.|(?!\1)[^\\\n]){0,200}\(\?<[=!]/g;
   while ((m = regExpCtorRe.exec(masked)) !== null) {
     const line = indexToLine(masked, m.index);
     if (isSuppressedAtLine(lines, line)) continue;
@@ -200,6 +290,14 @@ function findLookbehindTraps(masked, lines, file, built) {
   return findings;
 }
 
+function hasClassFixed(masked) {
+  return /(?:class|className)\s*=\s*["'][^"'>]{0,500}\bfixed\b[^"'>]{0,500}["']/.test(masked);
+}
+
+function hasCssPositionFixed(masked) {
+  return /\bposition\s*:\s*fixed\b/.test(masked);
+}
+
 export function scanContent(content, filePath, options = {}) {
   const {
     minSafariVersion = 1604, // 16.4
@@ -212,6 +310,8 @@ export function scanContent(content, filePath, options = {}) {
   const findings = [];
 
   const checkLegacy163 = minSafariVersion < 1604;
+  const checkLegacy174 = minSafariVersion < 1704;
+  const checkPre26 = minSafariVersion < 2600;
 
   // V4: @media range syntax in CSS or built CSS
   if (checkLegacy163 && (CSS_LIKE_EXTS.has(ext) || (built && ext === '.css'))) {
@@ -227,7 +327,7 @@ export function scanContent(content, filePath, options = {}) {
         line,
         built,
         message: 'CSS Media Queries Level 4 range syntax (@media (width >= ...)) is ignored completely by Safari <= 16.3.',
-        fix: 'Configure PostCSS/LightningCSS range downgrade for Safari <= 16.3, or confirm Safari 16.4+ baseline (--min-safari 16.4).',
+        fix: 'Confirm Safari 16.4+ baseline (--min-safari 16.4; required by Tailwind CSS v4 across multiple features) or downgrade CSS syntax if targeting <= 16.3.',
       }));
     }
   }
@@ -237,18 +337,15 @@ export function scanContent(content, filePath, options = {}) {
     findings.push(...findLookbehindTraps(masked, lines, filePath, built));
   }
 
-  // Built bundles only check compiled V4/V5 to avoid noisy heuristics on minified third-party libs.
   if (built) {
     return findings;
   }
 
-  // V1: sticky inside fixed overlay (same component/markup file heuristic)
-  if (MARKUP_EXTS.has(ext)) {
-    const hasFixedOverlay = /\bposition\s*:\s*fixed\b/.test(masked)
-      || /(?:class|className)=["'][^"']*\bfixed\b[^"']*\binset-0\b/.test(masked)
-      || /(?:class|className)=["'][^"']*\binset-0\b[^"']*\bfixed\b/.test(masked);
+  // V1: sticky co-located with position: fixed overlay (in markup OR standalone CSS/SCSS)
+  if ((MARKUP_EXTS.has(ext) || CSS_LIKE_EXTS.has(ext)) && masked.includes('sticky')) {
+    const hasFixedOverlay = hasCssPositionFixed(masked) || (MARKUP_EXTS.has(ext) && hasClassFixed(masked));
     if (hasFixedOverlay) {
-      const stickyRe = /\bposition\s*:\s*sticky\b|(?:class|className)=["'][^"']*\bsticky\b[^"']*["']/g;
+      const stickyRe = /\bposition\s*:\s*sticky\b|(?:class|className)\s*=\s*["'][^"'>]{0,500}\bsticky\b[^"'>]{0,500}["']/g;
       let m;
       while ((m = stickyRe.exec(masked)) !== null) {
         const line = indexToLine(masked, m.index);
@@ -258,7 +355,7 @@ export function scanContent(content, filePath, options = {}) {
           severity: 'warn',
           file: filePath,
           line,
-          message: 'sticky element co-located with fixed overlay; iOS 26 WebKit can fail to paint sticky inside fixed after deep scroll (DOM geometry checks still report visible).',
+          message: 'sticky element co-located with fixed positioning; iOS 26 WebKit can fail to paint sticky inside fixed overlays after deep scroll (DOM geometry checks still report visible).',
           fix: 'If an inner body container scrolls, replace sticky with relative (and shrink-0 in flex-col). Otherwise verify on real iOS 26 after deep background scroll.',
         }));
       }
@@ -279,47 +376,13 @@ export function scanContent(content, filePath, options = {}) {
           file: filePath,
           line,
           message: 'iOS UA version parsing relies on OS token without checking Version/; Safari on iOS 26+ freezes OS to 18_x.',
-          fix: 'Read Version/(\\d+\\.\\d+) first for Safari, and fall back to OS token for third-party/in-app iOS browsers.',
+          fix: 'Gate on iOS device first (so Android WebView and macOS Safari are excluded), then read Version/(\\d+\\.\\d+) for Safari and fall back to OS token.',
         }));
       }
     }
   }
 
-  // W1: Bare 1fr in CSS grid-template-columns or Tailwind grid-cols-[...]
-  if (CSS_LIKE_EXTS.has(ext) || MARKUP_EXTS.has(ext)) {
-    const gridPropRe = /grid-template-columns\s*:\s*([^;{}]+)/gi;
-    let m;
-    while ((m = gridPropRe.exec(masked)) !== null) {
-      if (!hasUnwrappedFr(m[1])) continue;
-      const line = indexToLine(masked, m.index);
-      if (isSuppressedAtLine(lines, line)) continue;
-      findings.push(makeFinding({
-        id: 'W1',
-        severity: 'warn',
-        file: filePath,
-        line,
-        message: 'Bare fr track in grid-template-columns expands to intrinsic content width in WebKit, causing page-level horizontal scroll.',
-        fix: 'Wrap fr tracks in minmax(0, 1fr) and ensure flex/grid children set min-width: 0.',
-      }));
-    }
-
-    const twGridRe = /\bgrid-cols-\[([^\]]+)\]/g;
-    while ((m = twGridRe.exec(masked)) !== null) {
-      if (!hasUnwrappedFr(m[1])) continue;
-      const line = indexToLine(masked, m.index);
-      if (isSuppressedAtLine(lines, line)) continue;
-      findings.push(makeFinding({
-        id: 'W1',
-        severity: 'warn',
-        file: filePath,
-        line,
-        message: 'Tailwind arbitrary grid-cols-[...fr...] uses bare fr; WebKit can expand track to long content width.',
-        fix: 'Replace bare 1fr with minmax(0,1fr) (e.g., grid-cols-[minmax(0,1fr)_auto]).',
-      }));
-    }
-  }
-
-  // W2: interactive-widget meta or visualViewport resize without scroll
+  // W1: interactive-widget meta (warn: supported in Safari 27.3 beta, not stable) & visualViewport resize without scroll
   if (MARKUP_EXTS.has(ext)) {
     const iwRe = /<meta\b[^>]*name\s*=\s*["']viewport["'][^>]*interactive-widget\s*=/gi;
     let m;
@@ -327,28 +390,30 @@ export function scanContent(content, filePath, options = {}) {
       const line = indexToLine(masked, m.index);
       if (isSuppressedAtLine(lines, line)) continue;
       findings.push(makeFinding({
-        id: 'W2',
-        severity: 'error',
+        id: 'W1',
+        severity: 'warn',
         file: filePath,
         line,
-        message: 'viewport interactive-widget is not supported in stable iOS Safari (WebKit Bug 259770); layout height will not shrink on keyboard open.',
-        fix: 'Handle keyboard offset via window.visualViewport (listening to both resize and scroll, filtering scale !== 1 and small deltas).',
+        message: 'viewport interactive-widget is not yet supported in stable iOS Safari (supported in Safari 27.3 beta; WebKit Bug 259770).',
+        fix: 'Pair with a window.visualViewport fallback (listening to both resize and scroll, ignoring scale !== 1 and small deltas) for stable iOS releases.',
       }));
     }
   }
 
   if (JS_LIKE_EXTS.has(ext) && /\bvisualViewport\b/.test(masked)) {
-    const vvResizeRe = /\bvisualViewport\??\.addEventListener\s*\(\s*['"]resize['"]/g;
-    const hasVvScroll = /\bvisualViewport\??\.addEventListener\s*\(\s*['"]scroll['"]/.test(masked)
-      || /\bvisualViewport\??\.onscroll\b/.test(masked)
-      || /for\s*\([^)]*['"]scroll['"][^)]*\)/.test(masked);
+    // Support both direct window.visualViewport.addEventListener and aliased const vv = window.visualViewport; vv.addEventListener(...)
+    const aliasMatch = masked.match(/\b(?:const|let|var)\s+(\w+)\s*=\s*(?:window\.)?visualViewport\b/);
+    const vvIdent = aliasMatch ? `(?:visualViewport|${aliasMatch[1]})` : 'visualViewport';
+    const vvResizeRe = new RegExp(`\\b${vvIdent}\\??\\.addEventListener\\s*\\(\\s*['"]resize['"]`, 'g');
+    const vvScrollRe = new RegExp(`\\b${vvIdent}\\??\\.(?:addEventListener\\s*\\(\\s*['"]scroll['"]|onscroll\\b)`);
+    const hasVvScroll = vvScrollRe.test(masked) || /for\s*\([^)]*['"]scroll['"][^)]*\)/.test(masked);
     if (!hasVvScroll) {
       let m;
       while ((m = vvResizeRe.exec(masked)) !== null) {
         const line = indexToLine(masked, m.index);
         if (isSuppressedAtLine(lines, line)) continue;
         findings.push(makeFinding({
-          id: 'W2',
+          id: 'W1',
           severity: 'warn',
           file: filePath,
           line,
@@ -359,12 +424,64 @@ export function scanContent(content, filePath, options = {}) {
     }
   }
 
-  // W3: iPhone|iPad UA check missing Macintosh + maxTouchPoints
+  // W2: iPhone + iPad UA check (any order, regex or .includes) missing maxTouchPoints
+  if (JS_LIKE_EXTS.has(ext) && /iphone/i.test(masked) && /ipad/i.test(masked) && !/\bmaxTouchPoints\b/.test(masked)) {
+    const iosRegexRe = /\/(?![*/])(?:\\.|[^/\n]){1,120}\//g;
+    let m;
+    while ((m = iosRegexRe.exec(masked)) !== null) {
+      const lit = m[0];
+      if (/iphone/i.test(lit) && /ipad/i.test(lit)) {
+        const line = indexToLine(masked, m.index);
+        if (isSuppressedAtLine(lines, line)) continue;
+        findings.push(makeFinding({
+          id: 'W2',
+          severity: 'warn',
+          file: filePath,
+          line,
+          message: 'iOS UA regex matches iPhone/iPad without checking maxTouchPoints; iPadOS 13+ desktop mode reports Macintosh.',
+          fix: 'Include (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1) so iPadOS traffic and telemetry are not missed.',
+        }));
+      }
+    }
+    const includesIphoneRe = /\.(?:includes|indexOf)\s*\(\s*['"]iPhone['"]\s*\)/g;
+    if (/\.(?:includes|indexOf)\s*\(\s*['"]iPad['"]\s*\)/.test(masked)) {
+      while ((m = includesIphoneRe.exec(masked)) !== null) {
+        const line = indexToLine(masked, m.index);
+        if (isSuppressedAtLine(lines, line)) continue;
+        findings.push(makeFinding({
+          id: 'W2',
+          severity: 'warn',
+          file: filePath,
+          line,
+          message: 'iOS UA string check tests iPhone/iPad without checking maxTouchPoints; iPadOS 13+ desktop mode reports Macintosh.',
+          fix: 'Include (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1) so iPadOS traffic and telemetry are not missed.',
+        }));
+      }
+    }
+  }
+
+  // W3: Unpadded new Date('2026-3-5') (error when minSafari < 26.0); legacy space/non-colon (warn only when minSafari < 17.4)
   if (JS_LIKE_EXTS.has(ext)) {
-    const iosUaRe = /\/[^/\n]*(?:iPhone\|iPad|iPad\|iPhone)[^/\n]*\//g;
-    if (!/\bmaxTouchPoints\b/.test(masked)) {
+    if (checkPre26) {
+      const unpaddedDateRe = /\b(?:new\s+Date|Date\.parse)\s*\(\s*(['"`])(\d{4}-(?:\d-\d{1,2}|\d{2}-\d)(?:[T\s][^'"`]*)?)\1\s*\)/g;
       let m;
-      while ((m = iosUaRe.exec(masked)) !== null) {
+      while ((m = unpaddedDateRe.exec(masked)) !== null) {
+        const line = indexToLine(masked, m.index);
+        if (isSuppressedAtLine(lines, line)) continue;
+        findings.push(makeFinding({
+          id: 'W3',
+          severity: 'error',
+          file: filePath,
+          line,
+          message: `Unpadded date string "${m[2]}" parses in Chrome/V8 but returns Invalid Date in WebKit 17.4–18.4 (fixed in WebKit 26.0).`,
+          fix: 'Zero-pad month and day to ISO 8601 (e.g. "2026-03-05") or pass numeric parts new Date(2026, 2, 5).',
+        }));
+      }
+    }
+    if (checkLegacy174) {
+      const legacyDateRe = /\b(?:new\s+Date|Date\.parse)\s*\(\s*(['"`])(\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2}[^'"`]*|T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?\s*[+-]\d{4}))\1\s*\)/g;
+      let m;
+      while ((m = legacyDateRe.exec(masked)) !== null) {
         const line = indexToLine(masked, m.index);
         if (isSuppressedAtLine(lines, line)) continue;
         findings.push(makeFinding({
@@ -372,61 +489,59 @@ export function scanContent(content, filePath, options = {}) {
           severity: 'warn',
           file: filePath,
           line,
-          message: 'iOS UA regex matches iPhone|iPad without checking maxTouchPoints; iPadOS 13+ desktop mode reports Macintosh.',
-          fix: 'Include (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1) so iPadOS traffic and telemetry are not missed.',
+          message: `Non-strict date string "${m[2]}" parses in WebKit 17.4+ but may fail in older pre-17 Safari builds.`,
+          fix: 'Normalize to strict ISO 8601 ("T" separator and colon offset like "+08:00" or "Z") when supporting Safari < 17.4.',
         }));
       }
     }
   }
 
-  // W4: new Date() / Date.parse() with space separator or non-colon timezone offset
-  if (JS_LIKE_EXTS.has(ext)) {
-    const badDateRe = /\b(?:new\s+Date|Date\.parse)\s*\(\s*(['"`])(\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2}[^'"`]*|T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?\s*[+-]\d{4}))\1\s*\)/g;
-    let m;
-    while ((m = badDateRe.exec(masked)) !== null) {
-      const line = indexToLine(masked, m.index);
-      if (isSuppressedAtLine(lines, line)) continue;
-      findings.push(makeFinding({
-        id: 'W4',
-        severity: 'error',
-        file: filePath,
-        line,
-        message: `Date string "${m[2]}" works in V8/Chrome but returns Invalid Date in Safari/WebKit.`,
-        fix: 'Use strict ISO 8601 with "T" separator and colon timezone offset (e.g. "2026-03-15T12:00:00+08:00" or "Z").',
-      }));
-    }
-  }
-
-  // W5: await before clipboard.writeText / window.open
+  // W4: Broken window.open(..., 'noopener') handle + async user activation traps
   if (JS_LIKE_EXTS.has(ext)) {
     findings.push(...findAsyncActivationTraps(masked, lines, filePath));
   }
 
-  // W7: document.cookie with max-age > 7 days (604800s)
-  if (JS_LIKE_EXTS.has(ext)) {
-    const cookieRe = /\bdocument\.cookie\s*=\s*[^\n]*?\bmax-age\s*=\s*(\d+)/gi;
+  // W6: document.cookie with long max-age (> 7 days) or computed max-age / expires
+  if (JS_LIKE_EXTS.has(ext) && masked.includes('document.cookie')) {
+    const cookieLiteralRe = /\bdocument\.cookie\s*=\s*[^\n]{0,300}?\bmax-age\s*=\s*(\d+)/gi;
     let m;
-    while ((m = cookieRe.exec(masked)) !== null) {
+    while ((m = cookieLiteralRe.exec(masked)) !== null) {
       const seconds = Number(m[1]);
       if (seconds <= 604800) continue;
       const line = indexToLine(masked, m.index);
       if (isSuppressedAtLine(lines, line)) continue;
       findings.push(makeFinding({
-        id: 'W7',
+        id: 'W6',
         severity: 'warn',
         file: filePath,
         line,
-        message: `document.cookie sets max-age=${seconds}s (> 7 days); WebKit ITP silently caps JS-set cookies to 7 days (24h with link decoration).`,
+        message: `document.cookie sets max-age=${seconds}s (> 7 days); WebKit ITP caps JS-set cookies to 7 days of Safari use (24h after cross-site link decoration).`,
         fix: 'Issue long-lived cookies via first-party HTTP Set-Cookie response headers instead of document.cookie.',
+      }));
+    }
+
+    const cookieExprRe = /\bdocument\.cookie\s*=\s*[^\n]{0,300}?(?:\bmax-age\s*=\s*\$\{|\bexpires\s*=)/gi;
+    while ((m = cookieExprRe.exec(masked)) !== null) {
+      const line = indexToLine(masked, m.index);
+      if (isSuppressedAtLine(lines, line)) continue;
+      findings.push(makeFinding({
+        id: 'W6',
+        severity: 'warn',
+        file: filePath,
+        line,
+        message: 'document.cookie sets dynamic max-age or expires; remember WebKit ITP caps JS-set cookies to 7 days of Safari use (24h with link decoration).',
+        fix: 'If > 7 days persistence is required, issue the cookie via first-party HTTP Set-Cookie instead of document.cookie.',
       }));
     }
   }
 
-  // M1: 100vh / h-screen inside fixed overlay or paired with vertical translate centering
-  if (CSS_LIKE_EXTS.has(ext) || MARKUP_EXTS.has(ext)) {
-    const hasOverlayOrCenterTransform = /\bposition\s*:\s*fixed\b|\bfixed\b|\btranslateY\s*\(\s*-50%|\btranslate\s*\([^)]*,-50%|-translate-y-1\/2/.test(masked);
+  // M1: 100vh / h-screen paired with real fixed positioning or vertical-center translate (never table-layout: fixed or prose)
+  if ((CSS_LIKE_EXTS.has(ext) || MARKUP_EXTS.has(ext)) && (masked.includes('100vh') || masked.includes('h-screen'))) {
+    const hasOverlayOrCenterTransform = hasCssPositionFixed(masked)
+      || (MARKUP_EXTS.has(ext) && hasClassFixed(masked))
+      || /\btranslateY\s*\(\s*-50%|\btranslate\s*\([^)]{0,40},-50%|-translate-y-1\/2/.test(masked);
     if (hasOverlayOrCenterTransform) {
-      const vhRe = /(?:(?:height|min-height|max-height)\s*:\s*100vh\b|\bh-screen\b|\bmin-h-screen\b)/gi;
+      const vhRe = /(?:(?:height|min-height|max-height)\s*:\s*100vh\b|(?:class|className)\s*=\s*["'][^"'>]{0,500}\b(?:min-)?h-screen\b[^"'>]{0,500}["'])/gi;
       let m;
       while ((m = vhRe.exec(masked)) !== null) {
         const line = indexToLine(masked, m.index);
@@ -443,32 +558,38 @@ export function scanContent(content, filePath, options = {}) {
     }
   }
 
-  // M2: window resize listener without width guard
+  // M2: window.addEventListener('resize', ...) inspecting callback body (not masked by unrelated file-level innerWidth)
   if (JS_LIKE_EXTS.has(ext)) {
-    const resizeRe = /\bwindow\.addEventListener\s*\(\s*['"]resize['"]/g;
-    const hasWidthGuard = /\b(?:innerWidth|clientWidth|matchMedia|visualViewport)\b/.test(masked);
-    if (!hasWidthGuard) {
-      let m;
-      while ((m = resizeRe.exec(masked)) !== null) {
-        const line = indexToLine(masked, m.index);
-        if (isSuppressedAtLine(lines, line)) continue;
-        findings.push(makeFinding({
-          id: 'M2',
-          severity: 'warn',
-          file: filePath,
-          line,
-          message: 'window resize listener has no innerWidth guard; scrolling collapses the mobile URL bar and fires height-only resize events.',
-          fix: 'Track last window.innerWidth and ignore height-only resize ticks (or observe container width via ResizeObserver).',
-        }));
-      }
+    const resizeCallRe = /\bwindow\.addEventListener\s*\(\s*['"]resize['"]\s*,/g;
+    let m;
+    while ((m = resizeCallRe.exec(masked)) !== null) {
+      const openParen = masked.indexOf('(', m.index);
+      const closeParen = openParen !== -1 ? findMatchingParen(masked, openParen) : -1;
+      const callSlice = closeParen !== -1 ? masked.slice(openParen, closeParen + 1) : masked.slice(m.index, m.index + 200);
+      // Inline callback check: if inline arrow/function, inspect its own body; if named handler, fall back to checking handler body/file.
+      const isInlineCallback = /=>|\bfunction\b/.test(callSlice);
+      const guarded = isInlineCallback
+        ? /\b(?:innerWidth|clientWidth|matchMedia|visualViewport)\b/.test(callSlice)
+        : /\b(?:innerWidth|clientWidth|matchMedia|visualViewport)\b/.test(masked);
+      if (guarded) continue;
+      const line = indexToLine(masked, m.index);
+      if (isSuppressedAtLine(lines, line)) continue;
+      findings.push(makeFinding({
+        id: 'M2',
+        severity: 'warn',
+        file: filePath,
+        line,
+        message: 'window resize listener has no innerWidth guard; scrolling collapses the mobile URL bar and fires height-only resize ticks.',
+        fix: 'For width-driven logic (truncation/collapse), ignore height-only resize by comparing window.innerWidth; keep height updates if the component genuinely depends on height.',
+      }));
     }
   }
 
-  // M3: overflow-x: hidden co-located with sticky
-  if (CSS_LIKE_EXTS.has(ext) || MARKUP_EXTS.has(ext)) {
-    const hasSticky = /\bposition\s*:\s*sticky\b|(?:class|className)=["'][^"']*\bsticky\b/.test(masked);
+  // M3: overflow-x: hidden co-located with sticky (affects both Chromium and WebKit)
+  if ((CSS_LIKE_EXTS.has(ext) || MARKUP_EXTS.has(ext)) && masked.includes('sticky') && masked.includes('overflow-x')) {
+    const hasSticky = /\bposition\s*:\s*sticky\b|(?:class|className)\s*=\s*["'][^"'>]{0,500}\bsticky\b/.test(masked);
     if (hasSticky) {
-      const overflowXHiddenRe = /\boverflow-x\s*:\s*hidden\b|\boverflow-x-hidden\b/gi;
+      const overflowXHiddenRe = /\boverflow-x\s*:\s*hidden\b|(?:class|className)\s*=\s*["'][^"'>]{0,500}\boverflow-x-hidden\b[^"'>]{0,500}["']/gi;
       let m;
       while ((m = overflowXHiddenRe.exec(masked)) !== null) {
         const line = indexToLine(masked, m.index);
@@ -478,18 +599,19 @@ export function scanContent(content, filePath, options = {}) {
           severity: 'warn',
           file: filePath,
           line,
-          message: 'overflow-x: hidden co-located with sticky; if it wraps a sticky descendant, overflow-y implicitly becomes auto and disables sticky.',
+          message: 'overflow-x: hidden co-located with sticky; if it wraps a sticky descendant, overflow-y implicitly becomes auto and disables sticky in both Chromium and WebKit.',
           fix: 'Fix the overflowing child (minmax(0, 1fr) / min-width: 0) or replace with overflow-x: clip (Safari 16.0+).',
         }));
       }
     }
   }
 
-  // M4: -webkit-text-stroke without paint-order; unload listener harming bfcache
-  if (CSS_LIKE_EXTS.has(ext) && /-webkit-text-stroke\b/i.test(masked) && !/\bpaint-order\b/i.test(masked)) {
-    const strokeRe = /-webkit-text-stroke\b/gi;
+  // M4: Bare 1fr in CSS grid-template-columns or Tailwind grid-cols-[...] (affects both Chromium and WebKit)
+  if (CSS_LIKE_EXTS.has(ext) || MARKUP_EXTS.has(ext)) {
+    const gridPropRe = /grid-template-columns\s*:\s*([^;{}]+)/gi;
     let m;
-    while ((m = strokeRe.exec(masked)) !== null) {
+    while ((m = gridPropRe.exec(masked)) !== null) {
+      if (!hasUnwrappedFr(m[1])) continue;
       const line = indexToLine(masked, m.index);
       if (isSuppressedAtLine(lines, line)) continue;
       findings.push(makeFinding({
@@ -497,8 +619,41 @@ export function scanContent(content, filePath, options = {}) {
         severity: 'warn',
         file: filePath,
         line,
-        message: '-webkit-text-stroke paints centered on glyph paths and eats thin strokes when paint-order is missing/unsupported.',
-        fix: 'Use a multi-directional text-shadow ring (e.g. 16 directions) for uniform cross-engine outlines, or verify paint-order: stroke fill.',
+        message: 'Bare fr track in grid-template-columns expands to intrinsic content width (in both Chromium and WebKit), causing horizontal overflow on narrow screens.',
+        fix: 'Wrap fr tracks in minmax(0, 1fr) and ensure flex/grid children set min-width: 0.',
+      }));
+    }
+
+    const twGridRe = /\bgrid-cols-\[([^\]]+)\]/g;
+    while ((m = twGridRe.exec(masked)) !== null) {
+      if (!hasUnwrappedFr(m[1])) continue;
+      const line = indexToLine(masked, m.index);
+      if (isSuppressedAtLine(lines, line)) continue;
+      findings.push(makeFinding({
+        id: 'M4',
+        severity: 'warn',
+        file: filePath,
+        line,
+        message: 'Tailwind arbitrary grid-cols-[...fr...] uses bare fr; long unwrapped strings can overflow narrow mobile viewports in Chromium and WebKit.',
+        fix: 'Replace bare 1fr with minmax(0,1fr) (e.g., grid-cols-[minmax(0,1fr)_auto]).',
+      }));
+    }
+  }
+
+  // M5: -webkit-text-stroke without paint-order; unload listener harming bfcache
+  if (CSS_LIKE_EXTS.has(ext) && /-webkit-text-stroke\b/i.test(masked) && !/\bpaint-order\b/i.test(masked)) {
+    const strokeRe = /-webkit-text-stroke\b/gi;
+    let m;
+    while ((m = strokeRe.exec(masked)) !== null) {
+      const line = indexToLine(masked, m.index);
+      if (isSuppressedAtLine(lines, line)) continue;
+      findings.push(makeFinding({
+        id: 'M5',
+        severity: 'warn',
+        file: filePath,
+        line,
+        message: '-webkit-text-stroke paints centered on glyph paths and eats thin strokes where paint-order is missing/unsupported.',
+        fix: 'Add paint-order: stroke fill (WebKit 17.4+) or use a multi-directional text-shadow ring for uniform cross-engine outlines.',
       }));
     }
   }
@@ -510,7 +665,7 @@ export function scanContent(content, filePath, options = {}) {
       const line = indexToLine(masked, m.index);
       if (isSuppressedAtLine(lines, line)) continue;
       findings.push(makeFinding({
-        id: 'M4',
+        id: 'M5',
         severity: 'warn',
         file: filePath,
         line,
@@ -563,8 +718,12 @@ export function collectFiles(targetPath, { built = false, maxFiles = 5000, maxBy
       }
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        if (!built && DEFAULT_IGNORE_DIRS.has(entry.name)) continue;
         if (entry.name === 'node_modules' || entry.name === '.git') continue;
+        if (!built) {
+          if (DEFAULT_IGNORE_DIRS.has(entry.name)) continue;
+          // Skip hidden directories like .claude, .nuxt, .next, .output, .vscode during source scans
+          if (entry.name.startsWith('.') && entry.name !== '.well-known') continue;
+        }
         walk(full);
       } else if (entry.isFile()) {
         if (!allowedExts.has(path.extname(entry.name).toLowerCase())) continue;
@@ -615,7 +774,7 @@ export async function checkUrlReferrerPolicy(rawUrl, { env = process.env, fetchI
       severity: 'error',
       file: parsed.toString(),
       line: 0,
-      message: 'HTTP response is missing explicit Referrer-Policy header; WebKit 26.x can inherit a stricter policy from the previous cross-site page (WebKit Bug 309645).',
+      message: 'HTTP response is missing explicit Referrer-Policy header; WebKit 26.x can inherit a stricter policy from the previous cross-site page (WebKit Bug 309645; fixed in Safari 27).',
       fix: 'Send "Referrer-Policy: strict-origin-when-cross-origin" on HTML document responses and pass referrerPolicy explicitly on same-origin fetch().',
     }));
   } else {
@@ -672,7 +831,7 @@ export function parseArgs(argv) {
 }
 
 function printHelp() {
-  console.log(`Usage: node scripts/check-ios-traps.mjs [paths...] [options]
+  console.log(`Usage: node <skill-dir>/scripts/check-ios-traps.mjs [paths...] [options]
 
 Options:
   --built <dir>          Scan emitted production CSS/JS bundles for V4 (@media range) & V5 (lookbehind)
@@ -695,9 +854,13 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, { 
   const minSafariVersion = parseSafariVersion(args.minSafari);
   const allFindings = [];
   let scannedFiles = 0;
+  const totalSkipped = { large: 0, limit: 0, error: 0 };
 
   for (const target of args.targets) {
-    const { files } = collectFiles(target, { built: false, maxFiles: args.maxFiles, maxBytes: args.maxBytes });
+    const { files, skipped } = collectFiles(target, { built: false, maxFiles: args.maxFiles, maxBytes: args.maxBytes });
+    totalSkipped.large += skipped.large;
+    totalSkipped.limit += skipped.limit;
+    totalSkipped.error += skipped.error;
     for (const file of files) {
       scannedFiles += 1;
       const content = fs.readFileSync(file, 'utf8');
@@ -707,7 +870,10 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, { 
   }
 
   for (const builtTarget of args.built) {
-    const { files } = collectFiles(builtTarget, { built: true, maxFiles: args.maxFiles, maxBytes: args.maxBytes });
+    const { files, skipped } = collectFiles(builtTarget, { built: true, maxFiles: args.maxFiles, maxBytes: args.maxBytes });
+    totalSkipped.large += skipped.large;
+    totalSkipped.limit += skipped.limit;
+    totalSkipped.error += skipped.error;
     for (const file of files) {
       scannedFiles += 1;
       const content = fs.readFileSync(file, 'utf8');
@@ -725,11 +891,14 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, { 
 
   const counts = { error: 0, warn: 0 };
   for (const f of allFindings) counts[f.severity] = (counts[f.severity] || 0) + 1;
+  const incomplete = totalSkipped.large > 0 || totalSkipped.limit > 0 || totalSkipped.error > 0;
 
   if (args.json) {
     log(JSON.stringify({
       minSafari: args.minSafari,
       scannedFiles,
+      incomplete,
+      skipped: totalSkipped,
       urlChecks,
       counts,
       findings: allFindings,
@@ -739,8 +908,15 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, { 
     for (const u of urlChecks) {
       log(`  [URL] ${u.url} -> HTTP ${u.status} | Referrer-Policy: ${u.referrerPolicy || '(missing)'}`);
     }
+    if (incomplete) {
+      log(`  [INCOMPLETE] Scan skipped files (max-files-hit=${totalSkipped.limit}, oversized=${totalSkipped.large}, read-errors=${totalSkipped.error}). Do NOT treat this scan as complete.`);
+    }
     if (allFindings.length === 0) {
-      log('  [OK] No guarded silent traps detected.');
+      if (incomplete) {
+        log('  [WARN] 0 findings in scanned subset, but some files were skipped.');
+      } else {
+        log('  [OK] No guarded silent traps detected.');
+      }
     } else {
       for (const f of allFindings) {
         const loc = f.line > 0 ? `${f.file}:${f.line}` : f.file;
@@ -750,11 +926,11 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, { 
         log(`    Fix: ${f.fix}`);
       }
     }
-    log(`Summary: ${counts.error} error(s), ${counts.warn} warning(s)`);
+    log(`Summary: ${counts.error} error(s), ${counts.warn} warning(s)${incomplete ? ' [INCOMPLETE]' : ''}`);
   }
 
   if (args.failOn === 'error' && counts.error > 0) return 1;
-  if (args.failOn === 'warn' && (counts.error > 0 || counts.warn > 0)) return 1;
+  if (args.failOn === 'warn' && (counts.error > 0 || counts.warn > 0 || incomplete)) return 1;
   return 0;
 }
 

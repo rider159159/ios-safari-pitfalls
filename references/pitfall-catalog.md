@@ -1,19 +1,20 @@
 # iOS Safari & WebKit Silent Pitfalls — Detailed Catalog
 
-Each entry documents a pattern that looks standard, passes Chromium/linters, and silently fails or throws on iOS/WebKit. Entries are grouped strictly by blast radius:
+Each entry documents a pattern that looks standard, passes linters, and silently fails or diverges on iOS/WebKit. Every entry records **Affected versions**, **Fixed in**, and **Verification** so stale guidance is easy to spot.
 
-- **`V1`–`V5`**: Version-pinned regressions, freezes, or syntax cutoffs.
-- **`W1`–`W7`**: All-WebKit engine/platform behaviors (affecting Safari, Chrome, Edge, Firefox, and in-app WebViews on iOS outside narrow regional exceptions).
-- **`M1`–`M4`**: Cross-mobile behaviors that hit hardest on iOS Safari.
+- **`V1`–`V5`**: Version-pinned Safari/WebKit regressions, freezes, or syntax cutoffs.
+- **`W1`–`W6`**: Safari/WebKit-specific behaviors that diverge from Chromium (affecting Safari, Chrome, Edge, Firefox, and in-app WebViews on iOS outside narrow regional exceptions).
+- **`M1`–`M5`**: Cross-browser and mobile traps (also reproducible in Chromium, most disruptive on mobile/iOS).
 
 ---
 
-## Version-Pinned Traps (`V1`–`V5`)
+## Version-Pinned Safari / WebKit Traps (`V1`–`V5`)
 
-### V1. `position: sticky` inside `position: fixed` overlays fails to paint (iOS 26)
+### V1. `position: sticky` inside `position: fixed` overlays fails to paint
 
-- **Scope:** iOS 26 (verified normal on iOS 27).
-- **Evidence:** Real-device reproduction on iOS 26 (no single confirmed public WebKit Bugzilla ID; related iOS 26.0 fixed/sticky scroll-shift and dialog backdrop regressions were tracked in [WebKit Bug 297779](https://bugs.webkit.org/show_bug.cgi?id=297779) and [Bug 300965](https://bugs.webkit.org/show_bug.cgi?id=300965) and patched in iOS 26.1).
+- **Affected versions:** iOS 26.
+- **Fixed in:** Verified normal on iOS 27 (no single confirmed public WebKit Bugzilla ID).
+- **Verification:** Real-device reproduction on iOS 26 & iOS 27.
 - **Symptom:** Scroll the underlying document deeply, then open a `position: fixed` modal/sheet whose header bar uses `position: sticky; top: 0`. The header and close button disappear visually, yet tapping where they should be still works—and `getBoundingClientRect()` / `elementFromPoint()` both report normal visible coordinates.
 - **Why standard diagnostics miss it:** The bug is in compositing/painting, not layout geometry. Automated DOM overflow/occlusion probes and Playwright WebKit cannot observe it.
 - **Wrong:**
@@ -34,12 +35,12 @@ Each entry documents a pattern that looks standard, passes Chromium/linters, and
 
 ---
 
-### V2. Cross-site navigation leaks previous page's `Referrer-Policy` (WebKit 26.x)
+### V2. Cross-site navigation leaks previous page's `Referrer-Policy`
 
-- **Scope:** WebKit 26.x.
-- **Evidence:** Production access logs + [WebKit Bug 309645](https://bugs.webkit.org/show_bug.cgi?id=309645) (status RESOLVED FIXED in `309382@main`, though production logs on later 26.x builds still showed residual occurrences, so explicit headers remain necessary).
+- **Affected versions:** WebKit 26.x.
+- **Fixed in:** [WebKit Bug 309645](https://bugs.webkit.org/show_bug.cgi?id=309645) (`309382@main`) and listed in Safari 27 release notes; production logs on later 26.x builds still showed residual occurrences, so explicit headers remain necessary.
+- **Verification:** Production access logs + WebKit Bugzilla & Safari 27 release notes.
 - **Symptom:** A user lands on your site from an external site that served a stricter `Referrer-Policy` (e.g., `origin`). When your page sends same-origin API requests, the `Referer` header is stripped to origin-only (`https://example.com/`) instead of the full URL. Any server-side or edge protection relying on full same-origin `Referer` misclassifies real visitors.
-- **Cause:** Cross-site navigation swaps WebKit processes and can inherit the previous document's `Referrer-Policy` if the landing document does not explicitly declare one.
 - **Safe:**
   1. Send `Referrer-Policy: strict-origin-when-cross-origin` on all HTML document responses (matches modern browser default; zero side effects on other engines).
   2. Pass `referrerPolicy: 'strict-origin-when-cross-origin'` explicitly on same-origin `fetch()` calls.
@@ -49,38 +50,49 @@ Each entry documents a pattern that looks standard, passes Chromium/linters, and
 
 ### V3. Safari UA freezes OS version starting at iOS 26
 
-- **Scope:** iOS 26+ Safari.
-- **Evidence:** [WebKit Features in Safari 26.0](https://webkit.org/blog/17333/webkit-features-in-safari-26-0/) documents freezing the OS token in the UA string (showing `18_6` as an example); production logs also exhibit `18_7`. **Never hardcode a single frozen version string.**
+- **Affected versions:** iOS 26+ Safari.
+- **Fixed in:** Intentional privacy/freeze change (not a bug to be reverted).
+- **Verification:** [WebKit Features in Safari 26.0](https://webkit.org/blog/17333/webkit-features-in-safari-26-0/) (shows `18_6` example) + production logs (also shows `18_7`) + empirical unit tests against Android WebView and macOS Safari UAs.
 - **Symptom:** Parsing `OS (\d+)_(\d+)` buckets iOS 26+ Safari users as iOS 18.x. Meanwhile, iOS Chrome (`CriOS`), LINE, and Google App do **not** emit a `Version/X.Y` token.
-- **Safe:** Prefer feature detection first. When version parsing is genuinely required (telemetry, log slicing, temporary OS workarounds):
+- **Pitfall in naive `Version/` parsing:** Reading `Version/` without first verifying the UA is an iOS device misidentifies **Android WebView** (`Version/4.0`) as `iOS 4.0` and **macOS Safari** (`Version/26.0`) as `iOS 26.0`!
+- **Safe:** Prefer feature detection first. When iOS version parsing is genuinely required:
   ```ts
-  export function parseIosMajorMinor(ua: string): string | null {
-    // 1. Safari emits Version/X.Y which reflects real Safari/iOS 26+ versions
+  export function parseIosMajorMinor(ua: string, isIpadDesktop = false): string | null {
+    // 1. Gate on actual iOS/iPadOS first (never misclassify Android WebView or macOS Safari)
+    const isIosUa = /\b(?:iPhone|iPad|iPod)\b/.test(ua);
+    const isIpadDesktopUa = isIpadDesktop && /\bMacintosh\b/.test(ua);
+    if (!isIosUa && !isIpadDesktopUa) return null;
+
+    // 2. Safari emits Version/X.Y which reflects real Safari/iOS 26+ versions
     const safariVer = ua.match(/\bVersion\/(\d+\.\d+)/);
     if (safariVer && /Safari\//.test(ua) && !/(CriOS|FxiOS|EdgiOS|OPiOS)/.test(ua)) {
       return safariVer[1];
     }
-    // 2. Third-party & in-app iOS browsers lack Version/; fall back to OS token
+
+    // 3. Third-party & in-app iOS browsers lack Version/; fall back to OS token
     const osVer = ua.match(/\bOS (\d+)_(\d+)/);
     return osVer ? `${osVer[1]}.${osVer[2]}` : null;
   }
   ```
+  *(On the client, pass `isIpadDesktop = navigator.maxTouchPoints > 1`. On the server from raw UA alone, iPadOS desktop-mode UAs are indistinguishable from macOS Safari.)*
 
 ---
 
-### V4. Built CSS `@media (width >= ...)` drops all breakpoints (Safari <= 16.3)
+### V4. Built CSS `@media (width >= ...)` drops all breakpoints
 
-- **Scope:** Safari & iOS Safari 16.3 and earlier (Media Queries Level 4 range syntax shipped in **Safari 16.4**, March 2023; verified on MDN / Can I Use).
+- **Affected versions:** Safari & iOS Safari <= 16.3.
+- **Fixed in:** Safari / iOS Safari 16.4 (March 2023).
+- **Verification:** MDN / Can I Use + built production CSS inspection.
 - **Trap:** Writing `@media (min-width: 768px)` in source CSS does **not** protect legacy Safari if Tailwind CSS v4 or a PostCSS plugin rewrites media queries into `@media (width >= 768px)` in the output bundle. Legacy iPads and Macs silently ignore every breakpoint and render mobile layout at desktop widths; legacy iPhones happen to look normal because they are already at mobile width.
-- **Safe:**
-  - Inspect the **compiled CSS output**, not source files (`node scripts/check-ios-traps.mjs --built ./dist --min-safari 16.3`).
-  - Either explicitly document Safari 16.4+ as your supported baseline, or enable range-syntax downgrade in PostCSS/LightningCSS when Safari <= 16.3 is required.
+- **Important Tailwind v4 caveat:** Tailwind CSS v4 officially requires **Safari 16.4+** across multiple CSS features (`@property`, modern color functions, etc.). Downgrading media query range syntax alone will **not** rescue Safari <= 16.3 on Tailwind v4—either accept Safari 16.4+ as your documented baseline or stay on a toolchain targeting older Safari.
 
 ---
 
-### V5. Regex lookbehind `(?<=...)` / `(?<!...)` crashes bundle at parse time (Safari <= 16.3)
+### V5. Regex lookbehind `(?<=...)` / `(?<!...)` crashes bundle at parse time
 
-- **Scope:** Safari & iOS Safari 16.3 and earlier (supported starting in **Safari 16.4**, verified on MDN / Can I Use).
+- **Affected versions:** Safari & iOS Safari <= 16.3.
+- **Fixed in:** Safari / iOS Safari 16.4 (March 2023).
+- **Verification:** MDN / Can I Use.
 - **Symptom:** Any regex literal containing `(?<=...)` or `(?<!...)` throws `SyntaxError: Invalid regular expression: invalid group specifier name` when the script/chunk is parsed—even if the branch is never executed. Standard bundlers (`esbuild`, `swc`, `@babel/preset-env`) generally do **not** transpile regex lookbehinds.
 - **Wrong (when Safari <= 16.3 is in scope):**
   ```js
@@ -93,31 +105,13 @@ Each entry documents a pattern that looks standard, passes Chromium/linters, and
 
 ---
 
-## All-WebKit Traps (`W1`–`W7`)
+## Safari / WebKit-Specific Behaviors (`W1`–`W6`)
 
-### W1. Grid `1fr` expands to intrinsic content width, causing horizontal scroll
+### W1. Virtual keyboard shrinks `visualViewport` only (`interactive-widget` unsupported in stable iOS)
 
-- **Scope:** WebKit (most visible on narrow iOS viewports with dynamic API/CMS text).
-- **Symptom:** A tab bar or card row using `grid-template-columns: 1fr 1fr` stretches wider than the viewport when a label is long, making the entire page scroll horizontally on iPhone while Chromium keeps the layout contained.
-- **Why:** `1fr` is shorthand for `minmax(auto, 1fr)`; WebKit honors the `auto` minimum content size of unwrapped children.
-- **Wrong:**
-  ```css
-  .tabs { display: grid; grid-template-columns: 1fr 1fr; }
-  ```
-- **Safe:**
-  ```css
-  .tabs { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
-  .tabs > * { min-width: 0; }
-  ```
-- **Testing note:** Pin fixture copy before testing—backend strings vary in length and can hide overflow on one run and break on the next.
-- **Repro:** `repro/w1-grid-1fr-overflow.html`.
-
----
-
-### W2. Virtual keyboard shrinks `visualViewport` only (`interactive-widget` unsupported on stable iOS)
-
-- **Scope:** iOS Safari/WebKit (and partially Android Chrome depending on `interactive-widget`).
-- **Evidence:** MDN / Can I Use confirm `interactive-widget=resizes-content` is **not supported in stable iOS Safari** ([WebKit Bug 259770](https://bugs.webkit.org/show_bug.cgi?id=259770) remains experimental/preview).
+- **Affected versions:** Stable iOS Safari (all releases prior to 27.3).
+- **Fixed in:** `interactive-widget` supported in **Safari 27.3 beta** ([WebKit Bug 259770](https://bugs.webkit.org/show_bug.cgi?id=259770)); not yet in stable iOS releases.
+- **Verification:** MDN / Can I Use / Safari 27.3 beta release notes + mobile testing.
 - **Symptom:** Bottom-fixed toolbars, floating surveys, or inputs inside cross-origin iframes get covered by the software keyboard; or scroll-hide widgets mistake keyboard appearance for scrolling.
 - **Safe pattern:**
   ```ts
@@ -150,9 +144,11 @@ Each entry documents a pattern that looks standard, passes Chromium/linters, and
 
 ---
 
-### W3. iPadOS desktop-mode UA reports `Macintosh`
+### W2. iPadOS desktop-mode UA reports `Macintosh`
 
-- **Scope:** iPadOS 13+.
+- **Affected versions:** iPadOS 13+.
+- **Fixed in:** Intentional Apple behavior.
+- **Verification:** Apple documentation + production telemetry code review.
 - **Symptom:** Matching `/iPhone|iPad/` misses iPad Safari in default desktop mode (`Macintosh; Intel Mac OS X ...`), creating blind spots in device branching and RUM/layout sampling.
 - **Safe:**
   ```ts
@@ -163,39 +159,60 @@ Each entry documents a pattern that looks standard, passes Chromium/linters, and
 
 ---
 
-### W4. `new Date()` rejects space-separated timestamps and non-colon timezone offsets
+### W3. Unpadded `new Date('2026-3-5')` returns `Invalid Date`
 
-- **Scope:** All Safari / WebKit (JSC strictly enforces ISO 8601 where V8 is lenient).
-- **Symptom:** Backend/SQL timestamps such as `'2026-03-15 12:00:00'` or `'2026-03-15T12:00:00+0800'` parse cleanly in Chrome and Node.js, but silently evaluate to `Invalid Date` (`NaN`) in Safari/iOS—displaying `NaN` countdowns or silently breaking date comparisons.
+- **Affected versions:** WebKit 17.4–18.4 (and older WebKit).
+- **Fixed in:** WebKit 26.0 (empirically verified: returns valid Date on WebKit 26.0 & 27.2).
+- **Verification:** Empirically tested across Chromium 156 and 5 WebKit builds (`17.4`, `18.2`, `18.4`, `26.0`, `27.2`).
+- **Symptom:** Unpadded date strings such as `'2026-3-5'` (single-digit month or day, common from form inputs or backend string concatenation) parse cleanly in Chromium/V8, but return `Invalid Date` (`NaN`) on WebKit 17.4–18.4.
+- **Historical note:** `'2026-03-15 12:00:00'` (space separator) and `'2026-03-15T12:00:00+0800'` (non-colon offset) **already parse cleanly on WebKit 17.4–27.2**—only legacy pre-17 WebKit rejected them. Normalizing all backend timestamps to zero-padded ISO 8601 remains safest across all engines.
 - **Wrong:**
   ```js
-  new Date('2026-03-15 12:00:00');        // Invalid Date in WebKit
-  new Date('2026-03-15T12:00:00+0800');   // Invalid Date in WebKit
+  new Date('2026-3-5');     // Invalid Date in WebKit 17.4–18.4; valid in Chrome
+  new Date(`${y}-${m}-${d}`); // Breaks whenever m < 10 or d < 10
   ```
 - **Safe:**
   ```js
-  export function parseBackendDate(input) {
-    const normalized = input
+  export function parseIsoDateSafe(y, m, d) {
+    return new Date(Number(y), Number(m) - 1, Number(d));
+  }
+
+  export function normalizeIsoDateString(input) {
+    return input
       .trim()
+      .replace(/^(\d{4})-(\d{1,2})-(\d{1,2})/, (_, y, m, d) =>
+        `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`)
       .replace(/^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})/, '$1T$2')
       .replace(/([+-]\d{2})(\d{2})$/, '$1:$2');
-    return new Date(normalized);
   }
   ```
-- **Repro:** `repro/w4-w5-w6-js-traps.html`.
+- **Repro:** `repro/w3-w4-w5-js-traps.html`.
 
 ---
 
-### W5. `await` before `navigator.clipboard.writeText()` or `window.open()` drops user activation
+### W4. Async user activation loss for `navigator.clipboard` and `window.open()`
 
-- **Scope:** All Safari / WebKit (strict transient user activation).
-- **Symptom:** Code that awaits a `fetch()` before calling `navigator.clipboard.writeText()` or `window.open()` often works in Chrome (~5s transient activation window) but throws `NotAllowedError` or returns `null` (blocked popup) in Safari/iOS.
-- **Wrong:**
+- **Affected versions:** Safari / WebKit (strictest on older iOS; modern WebKit still expires activation after short windows).
+- **Fixed in:** Ongoing security model. Per WebKit source, modern WebKit keeps transient activation for ~5s on clipboard writes and propagates activation across `fetch` for up to ~10s, so fast fetches may succeed on current Safari—while slower APIs, `setTimeout`/chained promises, or older iOS versions still fail with `NotAllowedError` or blocked popups.
+- **Verification:** WebKit source inspection + empirical `window.open` testing on Chromium 156 & WebKit 27.2.
+- **Wrong (classic broken workaround — do NOT pass `'noopener'` when you need to navigate the handle):**
+  ```js
+  // BROKEN in BOTH Chrome and Safari: 'noopener' forces window.open() to return null per HTML spec!
+  const popup = window.open('', '_blank', 'noopener');
+  const url = await fetchTargetUrl();
+  if (popup) popup.location.href = url; // NEVER RUNS — user is stranded on about:blank!
+  ```
+- **Safe (`window.open`):** Open synchronously **without** `'noopener'`, immediately null out `popup.opener`, then navigate:
   ```js
   button.addEventListener('click', async () => {
-    const url = await fetchShareUrl();
-    await navigator.clipboard.writeText(url); // NotAllowedError in Safari
-    window.open(url, '_blank');               // Blocked (returns null) in Safari
+    const popup = window.open('', '_blank');
+    if (popup) popup.opener = null;
+    try {
+      const url = await fetchTargetUrl();
+      if (popup) popup.location.href = url;
+    } catch {
+      popup?.close();
+    }
   });
   ```
 - **Safe (Clipboard):** Call `navigator.clipboard.write()` synchronously and pass the Promise into `ClipboardItem`:
@@ -207,47 +224,44 @@ Each entry documents a pattern that looks standard, passes Chromium/linters, and
     navigator.clipboard.write([new ClipboardItem({ 'text/plain': textBlobPromise })]);
   });
   ```
-- **Safe (`window.open`):** Open synchronously, navigate after resolve, close on failure:
-  ```js
-  button.addEventListener('click', async () => {
-    const popup = window.open('', '_blank', 'noopener');
-    try {
-      const url = await fetchTargetUrl();
-      if (popup) popup.location.href = url;
-    } catch {
-      popup?.close();
-    }
-  });
-  ```
-- **Repro:** `repro/w4-w5-w6-js-traps.html`.
+- **Repro:** `repro/w3-w4-w5-js-traps.html`.
 
 ---
 
-### W6. Clicking `<button>`, `<a>`, or `<input type="checkbox">` does not move focus in Safari
+### W5. Clicking `<button>`, `<a>`, or `<input type="checkbox">` does not move focus in Safari
 
-- **Scope:** Safari on macOS and iOS (intentional WebKit behavior matching native Apple UI semantics).
+- **Affected versions:** Safari on macOS and iOS (all versions).
+- **Fixed in:** Intentional WebKit/Apple native UI convention.
+- **Verification:** MDN & WebKit documentation. **Important:** Linux Playwright WebKit does **not** reproduce this behavior (it focuses the button like Chromium)—verify dropdown/combobox behavior on real macOS/iOS Safari.
 - **Symptom:** Clicking a `<button>` inside a dropdown blurs the active `<input>` and drops `document.activeElement` to `document.body` (`FocusEvent.relatedTarget` is `null`). Comboboxes/menus that close on `focusout` unless focus moves inside the container close before the click fires—or cancel selection.
 - **Safe:**
   - Close popovers via outside `pointerdown` (`!container.contains(e.target)`), not `focusout` alone.
   - For search/autocomplete suggestion lists, call `event.preventDefault()` on `mousedown` on the list container so clicking an option does not prematurely blur the input.
-- **Repro:** `repro/w4-w5-w6-js-traps.html`.
+- **Repro:** `repro/w3-w4-w5-js-traps.html`.
 
 ---
 
-### W7. WebKit ITP caps JS-set cookies and script-writable storage to 7 days (or 24 hours)
+### W6. WebKit ITP caps JS-set cookies and script-writable storage
 
-- **Scope:** All Safari / iOS WebKit (Intelligent Tracking Prevention, WebKit blog 2019–2020+).
-- **Symptom:** Setting `document.cookie = 'pref=1; max-age=31536000; path=/'` persists for a year in Chrome, but WebKit silently clamps any cookie written by `document.cookie` to **7 days** (or **24 hours** when arriving via decorated cross-site links). All script-writable storage (`localStorage`, `IndexedDB`, Cache API) is purged after 7 days of site inactivity without user interaction.
+- **Affected versions:** All Safari / iOS WebKit since ITP 2.1 / 2.3 (2019–present).
+- **Fixed in:** Intentional privacy policy.
+- **Verification:** WebKit Intelligent Tracking Prevention documentation.
+- **Exact rules:**
+  - **7-day rolling cap:** Applies to all script-writable storage (`document.cookie`, `localStorage`, `IndexedDB`, Service Worker caches) and counts **7 days of Safari use** without a user interaction on the site (not merely 7 calendar days with Safari unopened).
+  - **24-hour cap:** Applies to client-side `document.cookie` when the user arrives via cross-site **link decoration** (query parameters or fragment identifiers) from a domain classified by ITP as having tracking capabilities.
+  - **Home Screen web apps (PWAs):** Installed Home Screen apps maintain separate storage partitions and lifecycle from Safari browser tabs.
 - **Safe:** Issue persistent auth/session/preference cookies from a first-party HTTP `Set-Cookie` response header (without third-party CNAME cloaking), and treat `localStorage`/`IndexedDB` as a volatile cache backed by server state.
 
 ---
 
-## Cross-Mobile Traps Most Pronounced on iOS Safari (`M1`–`M4`)
+## Cross-Browser & Mobile Traps (`M1`–`M5`)
 
 ### M1. `100vh` ignores dynamic browser chrome + modal `flex` shrink & `transform` traps
 
-- **Scope:** All mobile browsers with dynamic toolbars; most disruptive on iOS Safari.
-- **Cause:** `100vh` is defined as the **large viewport height** (URL bar collapsed), not the currently visible height. When the URL bar is expanded, `100vh` + `top: 50%; transform: translateY(-50%)` pushes the modal top above the viewport and hides bottom buttons under the toolbar.
+- **Affected versions:** All mobile browsers with dynamic toolbars; most disruptive on iOS Safari.
+- **Fixed in:** Solved by CSS Values 4 dynamic viewport units (`dvh` / `svh`, Safari 15.4+).
+- **Verification:** Real mobile device screenshots & QA; flex-shrink verified empirically in Chromium & WebKit.
+- **Cause:** `100vh` equals the **large viewport height** (URL bar collapsed), not the currently visible height. When the URL bar is expanded, `100vh` + `top: 50%; transform: translateY(-50%)` pushes the modal top above the viewport and hides bottom buttons under the toolbar.
 - **Two secondary traps during the fix:**
   1. Do **not** leave `transform` on the modal backdrop itself (creates a containing block and complicates fixed/layer behavior).
   2. When switching a backdrop to `display: flex; align-items: center; justify-content: center;`, a modal box with only `max-width: 520px` and **no explicit `width`** shrinks to intrinsic text width (e.g., 520px collapses to ~200px). Always pair `max-width` with `width: 100%` (or `width: min(100% - 2rem, 520px)`).
@@ -273,17 +287,20 @@ Each entry documents a pattern that looks standard, passes Chromium/linters, and
 
 ---
 
-### M2. Scrolling collapses the URL bar and fires `window.resize`
+### M2. Scrolling collapses the mobile URL bar and fires height-only `window.resize`
 
-- **Scope:** Mobile browsers with dynamic chrome (iOS Safari, Android Chrome).
+- **Affected versions:** Mobile browsers with dynamic chrome (iOS Safari, Android Chrome).
+- **Fixed in:** Platform behavior.
+- **Verification:** Production code/commit history + real-device mobile scroll behavior.
 - **Symptom:** A user expands a "Show more" text block and begins scrolling; the URL bar retracts, firing `window.resize`, and a naive resize listener recalculates truncation and re-collapses the content.
-- **Safe:** Ignore height-only resize events:
+- **Scope caveat (do NOT apply blindly):** Only ignore height-only resize ticks in **width-driven** layout logic (truncation, collapse/expand, column counts). Components whose visibility or layout genuinely depends on viewport/container **height** (such as custom scrollbars or viewport-height containers) **need** height resize updates.
+- **Safe (for width-driven logic):**
   ```ts
   let lastWidth = window.innerWidth;
   window.addEventListener('resize', () => {
     if (window.innerWidth === lastWidth) return;
     lastWidth = window.innerWidth;
-    recalculateLayout();
+    recalculateWidthDrivenLayout();
   });
   ```
 
@@ -291,19 +308,44 @@ Each entry documents a pattern that looks standard, passes Chromium/linters, and
 
 ### M3. `overflow-x: hidden` silently disables `position: sticky`
 
-- **Scope:** CSS spec + WebKit/Chromium (especially common when patching `W1` horizontal overflow on iOS).
+- **Affected versions:** **Both Chromium and WebKit** (CSS Overflow spec behavior).
+- **Fixed in:** Use `overflow-x: clip` (supported in Safari 16.0+, Chrome 90+, Firefox 81+).
+- **Verification:** Empirically verified in Playwright Chromium (`stickyHiddenTop: -500` vs `stickyClipTop: 0`) and WebKit.
 - **Cause:** Setting `overflow-x: hidden` forces `overflow-y` to compute to `auto`, turning the wrapper into a scroll container and breaking every `position: sticky` descendant inside it.
-- **Safe:** Fix the actual overflowing child (`minmax(0, 1fr)`, `min-width: 0`) first. If clipping is still needed, use `overflow-x: clip` (supported since Safari 16.0), which clips visually without creating a scroll container.
+- **Safe:** Fix the actual overflowing child (`minmax(0, 1fr)`, `min-width: 0`) first. If clipping is still needed, use `overflow-x: clip`, which clips visually without creating a scroll container.
 
 ---
 
-### M4. `-webkit-text-stroke` without `paint-order` + swipe-back `bfcache` freeze
+### M4. Bare Grid `1fr` expands to intrinsic content width, causing horizontal overflow
 
-- **Text outline:** `-webkit-text-stroke` strokes centered on the glyph path; without `paint-order: stroke fill`, thick outlines cut into thin strokes (especially noticeable on CJK fonts). Where consistent cross-engine bounding boxes matter, use a 16-direction `text-shadow` outline instead.
+- **Affected versions:** **Both Chromium and WebKit** (CSS Grid spec behavior; most disruptive on narrow mobile viewports with dynamic API/CMS text).
+- **Fixed in:** Design pattern (always write `minmax(0, 1fr)`).
+- **Verification:** Empirically verified in Chromium 156 (390px viewport pushed to 783px) and WebKit.
+- **Why:** `1fr` is shorthand for `minmax(auto, 1fr)`, which respects the `auto` minimum content size of unwrapped children.
+- **Wrong:**
+  ```css
+  .tabs { display: grid; grid-template-columns: 1fr 1fr; }
+  ```
+- **Safe:**
+  ```css
+  .tabs { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .tabs > * { min-width: 0; }
+  ```
+- **Testing note:** Pin fixture copy before testing—backend strings vary in length and can hide overflow on one run and break on the next.
+- **Repro:** `repro/m4-grid-1fr-overflow.html`.
+
+---
+
+### M5. `-webkit-text-stroke` without `paint-order` + swipe-back `bfcache` freeze
+
+- **Affected versions:** Legacy engines lacking `paint-order` (note: `paint-order` is supported in WebKit 17.4+); all iOS Safari versions for `bfcache`.
+- **Fixed in:** `paint-order` in modern engines; `pageshow` (`event.persisted`) for `bfcache`.
+- **Verification:** Cross-engine bounding-box measurement (text-shadow) + WebKit `bfcache` docs.
+- **Text outline:** `-webkit-text-stroke` strokes centered on the glyph path; without `paint-order: stroke fill`, thick outlines cut into thin strokes (especially noticeable on CJK fonts). Where consistent cross-engine bounding boxes matter, use a 16-direction `text-shadow` outline.
 - **Swipe-back `bfcache`:** iOS Safari aggressively restores pages from `bfcache` on edge-swipe back without re-firing `DOMContentLoaded` or `load`, leaving disabled submit buttons, open loading overlays, or closed sockets stuck. Reset transient state inside:
   ```ts
   window.addEventListener('pageshow', (event) => {
     if (event.persisted) resetTransientUiAndConnections();
   });
   ```
-  Avoid `unload` listeners, which either fail to run reliably on iOS or degrade `bfcache` behavior.
+  Avoid `unload` listeners, which fail to run reliably on iOS and degrade `bfcache`.

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>W1 Repro — Grid 1fr vs minmax(0, 1fr) horizontal overflow</title>
+  <title>M4 Repro — Grid 1fr vs minmax(0, 1fr) horizontal overflow</title>
   <style>
     * { box-sizing: border-box; }
     body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, sans-serif; line-height: 1.5; }
@@ -28,6 +28,7 @@
     <a href="./index.html" style="color:#93c5fd;margin-left:auto;">&larr; Lab Index</a>
   </div>
 
+  <p style="margin: 1rem;">Note: Bare <code>1fr</code> expands to intrinsic content width on <strong>both Chromium and WebKit</strong> (most disruptive on narrow mobile viewports with dynamic API/CMS copy).</p>
   <div class="meter" id="meter">Measuring...</div>
 
   <div class="grid-demo broken" id="demo">

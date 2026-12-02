@@ -4,16 +4,14 @@
 
 > Nota: La documentación principal es la versión en inglés [README.md](./README.md); las traducciones pueden quedar ocasionalmente rezagadas.
 
-> Reglas de prevención en tiempo de escritura para **patrones estándar de CSS, JavaScript, salida de compilación y HTTP que pasan en Chrome, linters y emuladores de escritorio, pero fallan en silencio o lanzan errores en iOS Safari / WebKit**. Probado en Claude Code y compatible con cualquier herramienta de IA que use `SKILL.md`.
+> Reglas de prevención en tiempo de escritura para **patrones estándar de CSS, JavaScript, bundles compilados y HTTP que pasan en Chrome, linters y emuladores de escritorio, pero fallan en silencio o divergen en iOS Safari / WebKit**.
 
 ---
 
-## Por qué existe este Skill
+## Alcance y herramientas complementarias
 
-1. **Chrome, linters y emuladores muestran todo en verde:** `new Date('2026-03-15 12:00:00')`, `await` antes de `navigator.clipboard.writeText()` o `window.open()`, `grid-template-columns: 1fr`, `overflow-x: hidden` sobre `position: sticky`, u omitir `Referrer-Policy` funcionan sin error en Chrome.
-2. **Las herramientas de build reescriben CSS seguro:** Incluso escribiendo `@media (min-width: 768px)`, Tailwind CSS v4 / PostCSS compila a `@media (width >= 768px)`, anulando todos los breakpoints en Safari <= 16.3. Hay que inspeccionar el **bundle compilado**.
-3. **Las regresiones por versión evaden sondas DOM y emuladores:** En iOS 26, `sticky` dentro de un modal `fixed` puede dejar de pintarse mientras `getBoundingClientRect()` y `elementFromPoint()` informan coordenadas normales; WebKit 26.x puede heredar `Referrer-Policy` entre sitios (WebKit Bug `309645`); y Safari 26+ congela la versión del SO en el UA (`18_6` / `18_7`).
-4. **En iOS importa la versión, no la marca del navegador:** Salvo excepciones regionales acotadas (como la UE), Chrome, Edge, Firefox y los WebViews en iOS usan **WebKit**.
+- Para sintaxis moderna de JS/CSS y soporte de APIs web (`Set.union()`, RegExp `v`, CSS nesting, `Object.groupBy()`, `anchor-name`, `requestIdleCallback`), usa `eslint-plugin-compat`, `es-check` y plugins de compatibilidad de Stylelint con `browserslist`. Este Skill cubre lo que esas herramientas no detectan: **sintaxis válida con distinto comportamiento o renderizado en iOS/WebKit**.
+- Salvo excepciones regionales acotadas (UE), Chrome, Edge, Firefox y los WebViews en iOS usan **WebKit**.
 
 ---
 
@@ -21,39 +19,34 @@
 
 | Grupo | ID | Trampa | Alcance |
 | --- | --- | --- | --- |
-| **Por versión** | `V1` | `sticky` dentro de un overlay `fixed` no se pinta (geometría DOM sigue normal) | iOS 26 (corregido en 27) |
-| | `V2` | Navegación cross-site hereda `Referrer-Policy` previo (WebKit Bug `309645`) | WebKit 26.x |
-| | `V3` | Safari UA congela versión del SO (`18_6` / `18_7`); leer `Version/` primero | Safari iOS 26+ |
-| | `V4` | CSS compilado `@media (width >= ...)` ignora todos los breakpoints | Safari <= 16.3 |
+| **Por versión** | `V1` | `sticky` dentro de un overlay `fixed` no se pinta (geometría DOM normal) | iOS 26 (normal en 27) |
+| | `V2` | Navegación cross-site hereda `Referrer-Policy` previo (WebKit Bug `309645`) | WebKit 26.x (corregido Safari 27) |
+| | `V3` | Safari UA congela versión del SO (`18_6` / `18_7`); validar iOS antes de leer `Version/` | Safari iOS 26+ |
+| | `V4` | CSS compilado `@media (width >= ...)` ignora breakpoints (Tailwind v4 exige 16.4+) | Safari <= 16.3 |
 | | `V5` | Lookbehind regex `(?<=...)` / `(?<!...)` lanza `SyntaxError` al parsear | Safari <= 16.3 |
-| **Todo WebKit** | `W1` | Grid `1fr` se expande al ancho del contenido causando scroll horizontal | WebKit |
-| | `W2` | El teclado solo reduce `visualViewport` (`interactive-widget` no soportado en iOS estable) | iOS WebKit |
-| | `W3` | Modo escritorio de iPadOS reporta `Macintosh` en el UA | iPadOS 13+ |
-| | `W4` | `new Date()` rechaza fechas con espacio y offsets sin dos puntos (`+0800`) | Todo WebKit |
-| | `W5` | `await` antes de `clipboard.writeText()` / `window.open()` pierde la activación del usuario | Todo WebKit |
-| | `W6` | Hacer clic en `<button>`, `<a>` o checkbox no mueve el foco (`activeElement` -> `BODY`) | Safari (macOS/iOS) |
-| | `W7` | WebKit ITP limita `document.cookie` JS y almacenamiento a 7 días (24h con link decoration) | Todo WebKit |
-| **Móvil** | `M1` | `100vh` usa altura con barra contraída + trampa de contracción `flex` y `transform` | Móvil (peor en iOS) |
-| | `M2` | El scroll colapsa la barra de URL y dispara `window.resize` solo de altura | Móvil |
-| | `M3` | `overflow-x: hidden` calcula `overflow-y: auto` y rompe `position: sticky` | Móvil / WebKit |
-| | `M4` | `-webkit-text-stroke` recorta trazos sin `paint-order`; `bfcache` al deslizar omite `load` | Móvil / iOS |
+| **Safari / WebKit** | `W1` | El teclado solo reduce `visualViewport` (`interactive-widget` no estable; 27.3 beta) | iOS WebKit |
+| | `W2` | Modo escritorio de iPadOS reporta `Macintosh` en el UA | iPadOS 13+ |
+| | `W3` | `new Date('2026-3-5')` sin ceros devuelve `Invalid Date` (válido en Chrome) | WebKit 17.4–18.4 (ok en 26.0) |
+| | `W4` | Expiración de activación async en `clipboard` / `window.open()` + `window.open(..., 'noopener')` devuelve `null` | Safari / WebKit |
+| | `W5` | Hacer clic en `<button>`, `<a>` o checkbox no mueve el foco (`activeElement` -> `BODY`) | Safari (macOS/iOS) |
+| | `W6` | WebKit ITP limita `document.cookie` JS y almacenamiento (7 días de uso de Safari; 24h con link decoration) | Todo WebKit |
+| **Cross-Browser / Móvil** | `M1` | `100vh` usa altura con barra contraída + trampa de contracción `flex` y `transform` | Móvil (peor en iOS) |
+| | `M2` | El scroll colapsa la barra de URL y dispara `window.resize` solo de altura (filtrar solo lógica dependiente de ancho) | Móvil |
+| | `M3` | `overflow-x: hidden` calcula `overflow-y: auto` y rompe `position: sticky` | Chromium y WebKit |
+| | `M4` | Grid `1fr` se expande al ancho del contenido causando scroll horizontal | Chromium y WebKit |
+| | `M5` | `-webkit-text-stroke` recorta trazos sin `paint-order`; `bfcache` al deslizar omite `load` | Móvil / iOS |
 
 ---
 
 ## Inicio rápido
 
 ```bash
-# Escanear código fuente y bundles compilados (--built)
-node scripts/check-ios-traps.mjs ./src --built ./dist --min-safari 16.3
+SKILL_DIR="$HOME/.claude/skills/ios-safari-pitfalls"
 
-# Verificar cabecera Referrer-Policy en localhost (solo localhost por defecto)
-node scripts/check-ios-traps.mjs ./src --check-url http://localhost:3000/
-
-# Ejecutar pruebas de regresión integradas
-node --test scripts/check-ios-traps.test.mjs
-
-# Abrir el laboratorio mínimo de reproducción en un iPhone real
-python3 -m http.server 8080 -d repro
+node "$SKILL_DIR/scripts/check-ios-traps.mjs" ./src --built ./dist --min-safari 16.3
+node "$SKILL_DIR/scripts/check-ios-traps.mjs" ./src --check-url http://localhost:3000/
+node --test "$SKILL_DIR/scripts/check-ios-traps.test.mjs"
+python3 -m http.server 8080 -d "$SKILL_DIR/repro"
 ```
 
 ---

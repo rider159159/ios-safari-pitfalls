@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>W3 / W4 / W5 Repro — Safari JS Silent Traps</title>
+  <style>
+    :root { color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+    body { margin: 0; padding: 1rem; max-width: 760px; margin-inline: auto; line-height: 1.5; }
+    .card { border: 1px solid color-mix(in srgb, currentColor 20%, transparent); border-radius: 10px; padding: 1rem; margin: 1rem 0; }
+    button, input { font-size: 16px; padding: 0.45rem 0.7rem; border-radius: 6px; }
+    pre { padding: 0.75rem; border-radius: 6px; background: color-mix(in srgb, currentColor 8%, transparent); overflow-x: auto; font-size: 13px; }
+    .row { display: flex; gap: 0.5rem; flex-wrap: wrap; margin: 0.5rem 0; }
+  </style>
+</head>
+<body>
+  <p><a href="./index.html">&larr; Lab Index</a></p>
+  <h1>W3 / W4 / W5 — Safari JS Silent Traps</h1>
+
+  <div class="card">
+    <h2>W3 — Unpadded <code>new Date('2026-3-5')</code> (WebKit 17.4–18.4 fails; 26.0+ &amp; Chrome pass)</h2>
+    <pre id="w3-out">Running...</pre>
+  </div>
+
+  <div class="card">
+    <h2>W4 — Async <code>clipboard</code> &amp; <code>window.open</code> (and why <code>'noopener'</code> breaks navigation)</h2>
+    <div class="row">
+      <button id="w4-clip-broken">Broken (slow await): writeText()</button>
+      <button id="w4-clip-safe">Safe: sync ClipboardItem(Promise)</button>
+    </div>
+    <div class="row">
+      <button id="w4-open-noopener">Broken: window.open('', '_blank', 'noopener') returns null</button>
+      <button id="w4-open-safe">Safe: sync window.open() + opener=null + navigate</button>
+    </div>
+    <pre id="w4-out">Tap a button to test user activation and popup navigation...</pre>
+  </div>
+
+  <div class="card">
+    <h2>W5 — Clicking <code>&lt;button&gt;</code> does not move focus in macOS / iOS Safari</h2>
+    <p>Focus the input first, then tap the button. In Chrome (and Linux Playwright WebKit), <code>activeElement</code> becomes <code>#w5-btn</code>; in real macOS/iOS Safari, it drops to <code>BODY</code>.</p>
+    <div class="row">
+      <input id="w5-input" placeholder="1. Tap here first" />
+      <button id="w5-btn" type="button">2. Tap this button</button>
+    </div>
+    <pre id="w5-out">Waiting for click...</pre>
+  </div>
+
+  <script>
+    // W3
+    const samples = [
+      { input: '2026-3-5', note: 'Unpadded — Invalid Date in WebKit 17.4–18.4; OK in Chrome & WebKit 26+' },
+      { input: '2026-03-05', note: 'Zero-padded ISO date — safe' },
+      { input: '2026-03-15 12:00:00', note: 'Space separator — OK in WebKit 17.4–27.2; failed in older legacy WebKit' },
+      { input: '2026-03-15T12:00:00+08:00', note: 'Strict ISO 8601 — safe across all engines' },
+    ];
+    const w3Results = samples.map(({ input, note }) => {
+      const d = new Date(input);
+      return { input, valid: !Number.isNaN(d.getTime()), parsed: String(d), note };
+    });
+    document.getElementById('w3-out').textContent = JSON.stringify(w3Results, null, 2);
+
+    // W4
+    const w4Out = document.getElementById('w4-out');
+    const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+    const targetUrl = `${location.href.split('#')[0]}#navigated-ok`;
+
+    document.getElementById('w4-clip-broken').addEventListener('click', async () => {
+      w4Out.textContent = 'Waiting 5.5s to exceed WebKit clipboard gesture window...';
+      try {
+        await delay(5500);
+        await navigator.clipboard.writeText('async-copy-after-timeout');
+        w4Out.textContent = 'Slow async writeText(): SUCCEEDED (lenient context)';
+      } catch (err) {
+        w4Out.textContent = `Slow async writeText(): FAILED -> ${err.name}: ${err.message}`;
+      }
+    });
+
+    document.getElementById('w4-clip-safe').addEventListener('click', () => {
+      if (typeof ClipboardItem === 'undefined' || !navigator.clipboard?.write) {
+        w4Out.textContent = 'ClipboardItem API unavailable in this context (requires HTTPS/localhost).';
+        return;
+      }
+      const blobPromise = delay(150).then(() => new Blob(['safe-sync-clipboard-item'], { type: 'text/plain' }));
+      navigator.clipboard.write([new ClipboardItem({ 'text/plain': blobPromise })])
+        .then(() => { w4Out.textContent = 'Safe ClipboardItem(Promise): SUCCEEDED'; })
+        .catch((err) => { w4Out.textContent = `Safe ClipboardItem(Promise): FAILED -> ${err.name}: ${err.message}`; });
+    });
+
+    document.getElementById('w4-open-noopener').addEventListener('click', async () => {
+      // Passing 'noopener' returns null per HTML spec — cannot navigate the opened blank tab!
+      const win = window.open('', '_blank', 'noopener');
+      await delay(150);
+      w4Out.textContent = win
+        ? 'Unexpected non-null handle returned.'
+        : 'Broken window.open("", "_blank", "noopener"): returned null — script cannot navigate the opened blank tab!';
+    });
+
+    document.getElementById('w4-open-safe').addEventListener('click', async () => {
+      const win = window.open('', '_blank');
+      if (win) win.opener = null;
+      try {
+        await delay(150);
+        if (win) {
+          win.location.href = targetUrl;
+          w4Out.textContent = `Safe sync window.open() + opener=null: navigated to ${targetUrl}`;
+        } else {
+          w4Out.textContent = 'Safe sync window.open(): Blocked by popup blocker';
+        }
+      } catch (err) {
+        win?.close();
+        w4Out.textContent = `Navigation failed: ${err.message}`;
+      }
+    });
+
+    // W5
+    const w5Out = document.getElementById('w5-out');
+    let lastRelatedTarget = '(none)';
+    document.getElementById('w5-input').addEventListener('focusout', (e) => {
+      lastRelatedTarget = e.relatedTarget ? `${e.relatedTarget.tagName}#${e.relatedTarget.id}` : 'null';
+    });
+    document.getElementById('w5-btn').addEventListener('click', () => {
+      const ae = document.activeElement;
+      w5Out.textContent = JSON.stringify({
+        activeElementAfterButtonClick: ae ? `${ae.tagName}${ae.id ? '#' + ae.id : ''}` : null,
+        inputFocusoutRelatedTarget: lastRelatedTarget,
+        safariBehaviorObserved: !ae || ae.id !== 'w5-btn',
+      }, null, 2);
+    });
+  </script>
+</body>
+</html>

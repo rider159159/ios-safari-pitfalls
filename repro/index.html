@@ -22,20 +22,20 @@
 </head>
 <body>
   <h1>iOS Safari &amp; WebKit Silent Pitfalls — Repro Lab</h1>
-  <p>Open these zero-dependency pages on a real iPhone/iPad (over LAN) and compare against desktop Chromium.</p>
+  <p>Open these zero-dependency pages on a real iPhone/iPad (over LAN) or macOS Safari and compare against desktop Chromium.</p>
 
   <div class="card">
     <strong>Interactive Repro Pages</strong>
     <ul>
       <li><a href="./v1-fixed-sticky-ios26.html">V1 — <code>sticky</code> inside <code>fixed</code> modal fails to paint (iOS 26)</a></li>
-      <li><a href="./w1-grid-1fr-overflow.html">W1 — CSS Grid <code>1fr</code> vs <code>minmax(0, 1fr)</code> horizontal overflow</a></li>
+      <li><a href="./m4-grid-1fr-overflow.html">M4 — CSS Grid <code>1fr</code> vs <code>minmax(0, 1fr)</code> horizontal overflow (Chromium &amp; WebKit)</a></li>
       <li><a href="./m1-100vh-modal-and-flex-shrink.html">M1 — <code>100vh</code> modal clipping &amp; flex shrink-to-fit collapse</a></li>
-      <li><a href="./w4-w5-w6-js-traps.html">W4 / W5 / W6 — <code>new Date()</code>, async <code>clipboard</code>/<code>window.open</code>, and <code>&lt;button&gt;</code> focus</a></li>
+      <li><a href="./w3-w4-w5-js-traps.html">W3 / W4 / W5 — unpadded <code>new Date('2026-3-5')</code>, async <code>clipboard</code>/<code>window.open</code>, and <code>&lt;button&gt;</code> focus</a></li>
     </ul>
   </div>
 
   <div class="card">
-    <strong>Live Environment Probe (V3 UA Freeze, W2 VisualViewport, W3 iPadOS)</strong>
+    <strong>Live Environment Probe (V3 iOS-Gated UA Parser, W1 VisualViewport, W2 iPadOS)</strong>
     <pre id="probe">Measuring...</pre>
   </div>
 
@@ -44,10 +44,15 @@
   <div class="probe-ruler r-svh" id="r-svh"></div>
 
   <script>
-    function parseIosSafe(ua) {
+    function parseIosSafe(ua, isIpadDesktop) {
+      const isIosUa = /\b(?:iPhone|iPad|iPod)\b/.test(ua);
+      const isIpadDesktopUa = Boolean(isIpadDesktop && /\bMacintosh\b/.test(ua));
+      if (!isIosUa && !isIpadDesktopUa) {
+        return { source: 'non-iOS', version: null };
+      }
       const safariVer = ua.match(/\bVersion\/(\d+\.\d+)/);
       if (safariVer && /Safari\//.test(ua) && !/(CriOS|FxiOS|EdgiOS|OPiOS)/.test(ua)) {
-        return { source: 'Version/ (Safari)', version: safariVer[1] };
+        return { source: 'Version/ (iOS/iPadOS Safari)', version: safariVer[1] };
       }
       const osVer = ua.match(/\bOS (\d+)_(\d+)/);
       return osVer ? { source: 'OS token', version: `${osVer[1]}.${osVer[2]}` } : { source: 'none', version: null };
@@ -55,16 +60,16 @@
 
     function updateProbe() {
       const ua = navigator.userAgent;
+      const isIpadDesktop = /\bMacintosh\b/.test(ua) && navigator.maxTouchPoints > 1;
       const naiveOs = (ua.match(/\bOS (\d+)_(\d+)/) || [])[0] || '(none)';
-      const safeIos = parseIosSafe(ua);
-      const isIpadDesktop = /Macintosh/.test(ua) && navigator.maxTouchPoints > 1;
+      const safeIos = parseIosSafe(ua, isIpadDesktop);
       const vv = window.visualViewport;
       const out = {
         userAgent: ua,
         naiveOsMatch: naiveOs,
         v3SafeIosParse: safeIos,
         maxTouchPoints: navigator.maxTouchPoints,
-        w3IpadDesktopModeDetected: isIpadDesktop,
+        w2IpadDesktopModeDetected: isIpadDesktop,
         windowInner: `${window.innerWidth} x ${window.innerHeight}`,
         visualViewport: vv ? `${Math.round(vv.width)} x ${Math.round(vv.height)} (offsetTop=${Math.round(vv.offsetTop)}, scale=${vv.scale.toFixed(2)})` : 'unsupported',
         cssHeightsPx: {
