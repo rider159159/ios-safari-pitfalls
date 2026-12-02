@@ -4,6 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import {
   checkUrlReferrerPolicy,
@@ -157,7 +158,8 @@ test('W3: flags unpadded new Date("2026-3-5") in source AND built JS bundles (< 
   const builtHits = scanContent(`function x(){return new Date("2026-3-5")}`, 'dist/app.js', { minSafariVersion: 1805, built: true });
   assert.equal(builtHits.filter((h) => h.id === 'W3' && h.severity === 'error' && h.built).length, 1);
 
-  assert.equal(scanContent(unpadded, 'date.ts', { minSafariVersion: 2600 }).filter((h) => h.id === 'W3').length, 0);
+  assert.equal(scanContent(unpadded, 'date.ts', { minSafariVersion: 2604 }).filter((h) => h.id === 'W3').length, 0);
+  assert.equal(scanContent(unpadded, 'date.ts', { minSafariVersion: 2600 }).filter((h) => h.id === 'W3').length, 1);
 });
 
 test('W4: flags noopener & noreferrer handle bugs, async()=>{, multiline params, TS return types, shorthand & .then(); skips nested handlers', () => {
@@ -314,6 +316,168 @@ test('CLI skips dot-dirs (.claude), scans --built for W3, and exits non-zero on 
       { log: () => {} },
     );
     assert.equal(neverCode, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// [name, expected hits (0 = correct code that must stay quiet), source, file name, rule, options]
+const CASES = [
+  ['first await IS the clipboard call (correct code)',0,`const f = async () => { await navigator.clipboard.writeText('x'); };`,'a.ts','W4'],
+  ['try/catch correct clipboard',0,`async function copy(t) {\n  try {\n    await navigator.clipboard.writeText(t);\n    toast('ok');\n  } catch {}\n}`,'a.ts','W4'],
+  ['multiline nested handler (correct code)',0,`const load = async () => {\n const a = await api();\n btn.addEventListener('click', () => {\n  window.open(a.url);\n });\n};`,'a.ts','W4'],
+  ['object callback prop (correct code)',0,`const load = async () => {\n const a = await api();\n dialog({ confirm: () => window.open(a.url) });\n};`,'a.ts','W4'],
+  ['setTimeout after await (real trap)',1,`const load = async () => {\n const a = await api();\n setTimeout(() => {\n  window.open(a.url);\n }, 0);\n};`,'a.ts','W4'],
+  ['destructured param',1,`async function open({ url }) { const u = await f(url); window.open(u); }`,'a.js','W4'],
+  ['callback-type param',1,`const go = async (cb: () => void): Promise<void> => { await cb(); window.open(u); };`,'a.ts','W4'],
+  ['object return type',1,`const go = async (): Promise<{ id: number }> => { await f(); window.open(u); };`,'a.ts','W4'],
+  ['generic',1,`const go = async <T>(x: T): Promise<void> => { await f(); window.open(u); };`,'a.ts','W4'],
+  ['open(await x)',1,`const go = async () => { window.open(await getUrl()); };`,'a.ts','W4'],
+  ['expression arrow',1,`btn.onclick = async () => window.open(await getUrl());`,'a.ts','W4'],
+  ['brace in string',1,`const go = async () => { const s = '}'; await f(s); window.open(u); };`,'a.ts','W4'],
+  ['reassign noopener',1,`let popup;\npopup = window.open('', '_blank', 'noopener');`,'a.ts','W4'],
+  ['this.popup noopener',1,`this.popup = window.open('', '_blank', 'noopener');`,'a.ts','W4'],
+  ['fire-and-forget noopener (correct)',0,`window.open(url, '_blank', 'noopener');`,'a.ts','W4'],
+  ['url regex hides rest of line',1,`const r = /https?:\\/\\//; const d = new Date('2026-3-5');`,'a.ts','W3'],
+  ['backtick regex then commented code',0,"const r = /`/;\n// const d = new Date('2026-3-5');",'a.ts','W3'],
+  ['template date',1,'const d = new Date(`${y}-${m}-${d0}`);','a.ts','W3'],
+  ['padded template date (correct)',0,"const d = new Date(`${y}-${String(m).padStart(2,'0')}-${String(dd).padStart(2,'0')}T00:00:00`);",'a.ts','W3'],
+  ['vue spec block prose',0,`<template><p/></template>\n<spec lang="md">\n- never write new Date('2026-3-5')\n</spec>\n`,'A.vue','W3'],
+  ['min return/regex',1,`function a(x){return/(?<=a)b/.test(x)}`,'b.js','V5',{minSafariVersion:1603,built:true}],
+  ['min arrow regex',1,`const a=x=>/(?<=a)b/.test(x)`,'b.js','V5',{minSafariVersion:1603,built:true}],
+  ['named group is fine',0,`const a=/(?<year>\\d+)/`,'b.js','V5',{minSafariVersion:1603,built:true}],
+  ['RegExp() no new',1,`const a=RegExp("(?<=a)b")`,'b.js','V5',{minSafariVersion:1603,built:true}],
+  ['single slash string then ua regex',1,`const p = '/x'; const ios = /iPad|iPhone/.test(ua);`,'a.ts','W2'],
+  ['lowercase includes',1,`const i = ua.toLowerCase().includes('iphone') || ua.includes('ipad');`,'a.ts','W2'],
+  ['table-fixed + min-h-screen (correct)',0,`<div class="min-h-screen"><table class="table-fixed"></table></div>`,'A.vue','M1'],
+  ['variant with >',1,`<div class="fixed h-screen [&>p]:mt-2"></div>`,'A.vue','M1'],
+  ['page min-h-screen + fixed button elsewhere',0,`<div class="min-h-screen"><button class="fixed bottom-0"></button></div>`,'A.vue','M1'],
+  ['max-h-screen is not h-screen? (still 100vh) ',1,`<div class="fixed max-h-screen"></div>`,'A.vue','M1'],
+  ['cookie delete new Date(0)',0,'document.cookie = `a=; expires=${new Date(0).toUTCString()}; path=/`;','a.ts','W6'],
+  ['max-age concat',1,`document.cookie = 'a=1; max-age=' + 60 * 60 * 24 * 365;`,'a.ts','W6'],
+  ['vv non-null',1,`window.visualViewport!.addEventListener('resize', f);`,'a.ts','W1'],
+  ['sticky sibling after fixed (correct)',0,`<div><div class="fixed top-0"></div><aside class="sticky top-0"></aside></div>`,'A.vue','V1'],
+  ['sticky nested in fixed',1,`<div class="fixed inset-0"><img src="x"><header class="sticky top-0"/></div>`,'A.vue','V1'],
+  ['css unrelated',0,`.back-to-top{position:fixed;bottom:0}\n.table th{position:sticky;top:0}`,'a.css','V1'],
+  ['css descendant',1,`.modal{position:fixed;inset:0}\n.modal header{position:sticky;top:0}`,'a.css','V1'],
+  ['css BEM',1,`.modal{position:fixed;inset:0}\n.modal__header{position:sticky;top:0}`,'a.css','V1'],
+  ['scss nested',1,`.modal{position:fixed;\n .head{position:sticky}\n}`,'a.scss','V1'],
+  ['no-semicolon after await',1,`const go = async () => {\n  const u = await f()\n  window.open(u)\n}`,'a.ts','W4'],
+  ['no-semicolon sync before',0,`const f = x => x\nfunction go() {\n  window.open('/a')\n}`,'a.ts','W4'],
+  ['sync open then await',0,`async function go() {\n  const p = window.open('', '_blank')\n  if (p) p.opener = null\n  const u = await f()\n  p.location.href = u\n}`,'a.ts','W4'],
+  ['if await cond',1,`async function go() { if (await ok()) { window.open('/a'); } }`,'a.ts','W4'],
+  ['await && open',1,`async function go() { (await ok()) && window.open('/a'); }`,'a.ts','W4'],
+  ['await Promise.all([clip])',0,`async function go() { await Promise.all([navigator.clipboard.writeText('a'), log()]); }`,'a.ts','W4'],
+  ['second clip after await',1,`async function go() { await save(); await navigator.clipboard.writeText('a'); }`,'a.ts','W4'],
+  ['nested async await does not count',0,`function go() { const h = async () => { await f(); }; h(); window.open('/a'); }`,'a.ts','W4'],
+  ['nested async in async',0,`async function go() { const h = async () => { await f(); }; window.open('/a'); }`,'a.ts','W4'],
+  ['chained await newline',1,`async function go() {\n  const u = await api\n    .get('/x')\n    .json();\n  window.open(u);\n}`,'a.ts','W4'],
+  ['try catch finally',1,`async function go() {\n  try {\n    await f();\n  } finally {\n    window.open('/a');\n  }\n}`,'a.ts','W4'],
+  ['class private async',1,`class A { async #go(): Promise<void> { await f(); window.open('/a'); } }`,'a.ts','W4'],
+  ['object method default arg call',1,`const o = { async go(a = mk()) { await f(); window.open('/a'); } };`,'a.ts','W4'],
+  ['union return type',1,`async function go(a: string): Promise<string | null> { await f(); window.open('/a'); }`,'a.ts','W4'],
+  ['switch inside',1,`async function go(k) { await f(); switch (k) { case 1: window.open('/a'); } }`,'a.ts','W4'],
+  ['nextTick callback',1,`async function go() { await f(); nextTick(() => { window.open('/a'); }); }`,'a.ts','W4'],
+  ['promise then multiline',1,`fetch('/x')\n  .then((r) => r.json())\n  .then((d) => {\n    window.open(d.url);\n  });`,'a.ts','W4'],
+  ['then handler registers click',0,`fetch('/x').then((d) => { btn.addEventListener('click', () => { window.open(d.url); }); });`,'a.ts','W4'],
+  ['jsx onClick after await',0,`async function Page() { const d = await get(); return <button onClick={() => window.open(d.url)}>Don't</button>; }`,'a.tsx','W4'],
+  ['jsx async onClick',1,`function P() { return <p>Don't <button onClick={async () => { await f(); window.open('/a'); }}>x</button></p>; }`,'a.tsx','W4'],
+  ['vue script',1,`<template>\n<p>Don't</p>\n</template>\n<script setup lang="ts">\nconst go = async (): Promise<void> => {\n  await f();\n  window.open('/a');\n};\n</script>\n`,'A.vue','W4'],
+  ['string mention',0,`const s = "await x; window.open('/a')";`,'a.ts','W4'],
+  ['comment mention',0,`async function go() { await f(); /* window.open('/a') */ }`,'a.ts','W4'],
+  ['template literal expr',1,"async function go() { const s = `${await f()}`; window.open(s); }",'a.ts','W4'],
+  ['noopener real url kept',1,`const w: Window | null = window.open(\n  url,\n  '_blank',\n  'noopener,noreferrer',\n);`,'a.ts','W4'],
+  ['noopener in url only',0,`const w = window.open('/docs/noopener', '_blank');`,'a.ts','W4'],
+  ['arrow implicit fire-forget',0,`const go = () => window.open(u, '_blank', 'noopener');`,'a.ts','W4'],
+  ['comparison not assign',0,`if (w === window.open(u, '_blank', 'noopener')) {}`,'a.ts','W4'],
+  ['division not regex',1,`const a = b / c; const d = new Date('2026-3-5'); const e = f / g;`,'a.ts','W3'],
+  ['regex with quote',1,`const r = /['"]/; // it's\nconst d = new Date('2026-3-5');`,'a.ts','W3'],
+  ['commented date',0,`// new Date('2026-3-5')\n/* new Date('2026-3-5') */`,'a.ts','W3'],
+  ['padded helper',0,"const d = new Date(`${y}-${pad(m)}-${pad(d0)}`);",'a.ts','W3'],
+  ['scss url keeps rest',1,`.a { background: url(https://x/y.png); position: fixed; height: 100vh; }`,'a.scss','M1'],
+  ['scss media switch',0,`.b { position: fixed; @media (min-width: 9px) { position: sticky; } }`,'a.scss','V1'],
+  ['scss & nested',1,`.b { position: fixed; &__head { position: sticky; } }`,'a.scss','V1'],
+  ['modifier same element',0,`.b { position: fixed; &--pin { position: sticky; } }`,'a.scss','V1'],
+  ['vue style + markup',1,`<template>\n<div class="ov"><header class="hd"></header></div>\n</template>\n<style>\n.ov{position:fixed}\n.hd{position:sticky;top:0}\n</style>\n`,'A.vue','V1'],
+  ['jsx className',1,`<div className="fixed inset-0"><header className={cx('sticky', a && 'b')} /></div>`,'a.tsx','V1'],
+  ['md:sticky in fixed',1,`<div class="fixed"><p class="md:sticky"></p></div>`,'A.vue','V1'],
+  ['non-sticky token',0,`<div class="fixed"><p class="non-sticky"></p></div>`,'A.vue','V1'],
+  ['br does not nest',0,`<div class="fixed"><br></div><p class="sticky"></p>`,'A.html','V1'],
+  ['attr with gt',1,`<div class="fixed" v-if="a > b"><p class="sticky"></p></div>`,'A.vue','V1'],
+  ['m3 nested',1,`<div class="overflow-x-hidden"><p class="sticky"></p></div>`,'A.vue','M3'],
+  ['m3 sibling',0,`<div class="overflow-x-hidden"></div><p class="sticky"></p>`,'A.vue','M3'],
+  ['m1 panel in fixed',1,`<div class="fixed"><div class="h-screen"></div></div>`,'A.vue','M1'],
+  ['m1 page height only',0,`<div class="h-screen"></div>`,'A.vue','M1'],
+  ['m1 object class',1,`<div :class="{ fixed: open, 'h-screen': open }"></div>`,'A.vue','M1'],
+  ['cookie delete maxage 0 tpl',0,"document.cookie = `a=; Max-Age=0; path=/`;",'a.ts','W6'],
+  ['suppress',0,`// ios-safari-pitfalls-ignore\nconst d = new Date('2026-3-5');`,'a.ts','W3'],
+];
+
+for (const [name, expected, source, file, rule, options] of CASES) {
+  test(`${rule} ${expected === 0 ? 'stays quiet' : 'is reported'}: ${name}`, () => {
+    const hits = scanContent(source, file, options).filter((h) => h.id === rule);
+    if (expected === 0) assert.deepEqual(hits, []);
+    else assert.ok(hits.length >= 1, 'expected at least one finding');
+  });
+}
+
+test('every "Wrong" example in the catalog is reported and every "Safe" example stays quiet', () => {
+  const catalog = fs.readFileSync(fileURLToPath(new URL('../references/pitfall-catalog.md', import.meta.url)), 'utf8');
+  const extOf = { html: 'vue', css: 'css', js: 'js', ts: 'ts' };
+  const seen = { Wrong: 0, Safe: 0 };
+  for (const section of catalog.split(/^### /m).slice(1)) {
+    const rule = section.slice(0, 2);
+    const blockRe = /\*\*(Wrong|Safe)[^\n]*\n\s*```(\w+)\n([\s\S]*?)```/g;
+    for (const [, kind, lang, source] of section.matchAll(blockRe)) {
+      const hits = scanContent(source, `example.${extOf[lang]}`, { minSafariVersion: 1603 }).filter((h) => h.id === rule);
+      seen[kind] += 1;
+      if (kind === 'Wrong') assert.ok(hits.length >= 1, `${rule} Wrong example is not reported:\n${source}`);
+      else assert.deepEqual(hits, [], `${rule} Safe example is reported:\n${source}`);
+    }
+  }
+  assert.ok(seen.Wrong >= 5 && seen.Safe >= 8, JSON.stringify(seen));
+});
+
+test('V2: origin-when-cross-origin keeps same-origin paths, and the last known policy in a list wins', async () => {
+  const check = async (policy) => {
+    const fetchImpl = async () => ({ status: 200, headers: new Headers({ 'referrer-policy': policy }) });
+    const { findings } = await checkUrlReferrerPolicy('http://localhost/', { env: {}, fetchImpl });
+    return findings.length;
+  };
+  assert.equal(await check('origin-when-cross-origin'), 0);
+  assert.equal(await check('no-referrer, strict-origin-when-cross-origin'), 0);
+  assert.equal(await check('strict-origin-when-cross-origin, origin'), 1);
+});
+
+test('V2: a redirect to a host that is not allowed is refused before it is requested', async () => {
+  const requested = [];
+  const fetchImpl = async (url) => {
+    requested.push(url);
+    return { status: 302, headers: new Headers({ location: 'https://example.com/' }) };
+  };
+  await assert.rejects(checkUrlReferrerPolicy('http://localhost/', { env: {}, fetchImpl }), /Refusing non-local host/);
+  assert.deepEqual(requested, ['http://localhost/']);
+});
+
+test('CLI: an empty target is incomplete, and directories skipped by default are listed', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ios-pitfalls-'));
+  try {
+    const run = async (args) => {
+      const out = [];
+      const code = await runCli(args, {}, { log: (s) => out.push(s) });
+      return { code, text: out.join('\n') };
+    };
+    const empty = await run(['--built', tmp]);
+    assert.equal(empty.code, 1);
+    assert.match(empty.text, /\[INCOMPLETE\] No scannable files/);
+    assert.doesNotMatch(empty.text, /\[OK\]/);
+
+    fs.mkdirSync(path.join(tmp, 'build'));
+    fs.writeFileSync(path.join(tmp, 'build', 'a.ts'), 'export {};');
+    fs.writeFileSync(path.join(tmp, 'ok.ts'), 'export {};');
+    const noted = await run([tmp]);
+    assert.equal(noted.code, 0);
+    assert.match(noted.text, /\[NOTE\] Not scanned by default: .*build/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

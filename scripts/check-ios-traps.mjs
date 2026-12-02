@@ -98,95 +98,207 @@ function isSuppressedAtLine(lines, lineNum) {
   return current.includes(marker) || prev.includes(marker);
 }
 
-/**
- * Single-pass string-aware comment masker for JS/TS/CSS/SCSS blocks.
- * Preserves quoted strings (so "image/*" or "https://..." is never corrupted)
- * while replacing real comments with spaces and preserving exact line numbers.
- */
-function maskCodeComments(src, allowLineComments = true) {
-  const len = src.length;
-  const out = new Array(len);
-  let i = 0;
-  let quote = 0; // 0 = none, 34 = ", 39 = ', 96 = `
+const REGEX_PREV_WORDS = new Set([
+  'return', 'typeof', 'case', 'in', 'of', 'delete', 'void', 'throw', 'new', 'else', 'do', 'await', 'yield',
+]);
 
-  while (i < len) {
-    const ch = src.charCodeAt(i);
-    if (quote !== 0) {
-      out[i] = src[i];
-      if (ch === 92 && i + 1 < len) { // backslash escape
-        i += 1;
-        out[i] = src[i];
-      } else if (ch === quote) {
-        quote = 0;
-      } else if (ch === 10 && quote !== 96) {
-        // Unterminated single/double quote cannot span lines in CSS/JS
-        quote = 0;
-      }
-      i += 1;
-      continue;
-    }
+function skipSpaceBack(code, from) {
+  let i = from;
+  while (i >= 0 && /\s/.test(code[i])) i -= 1;
+  return i;
+}
 
-    // Start of string literal
-    if (ch === 34 || ch === 39 || ch === 96) {
-      quote = ch;
-      out[i] = src[i];
-      i += 1;
-      continue;
-    }
-
-    // Block comment /* ... */
-    if (ch === 47 && i + 1 < len && src.charCodeAt(i + 1) === 42) {
-      out[i] = ' ';
-      out[i + 1] = ' ';
-      i += 2;
-      while (i < len) {
-        if (src.charCodeAt(i) === 42 && i + 1 < len && src.charCodeAt(i + 1) === 47) {
-          out[i] = ' ';
-          out[i + 1] = ' ';
-          i += 2;
-          break;
-        }
-        out[i] = src.charCodeAt(i) === 10 ? '\n' : ' ';
-        i += 1;
-      }
-      continue;
-    }
-
-    // Line comment // ...
-    if (allowLineComments && ch === 47 && i + 1 < len && src.charCodeAt(i + 1) === 47) {
-      while (i < len && src.charCodeAt(i) !== 10) {
-        out[i] = ' ';
-        i += 1;
-      }
-      continue;
-    }
-
-    out[i] = src[i];
-    i += 1;
-  }
-
-  return out.join('');
+function wordEndingAt(code, end) {
+  let start = end;
+  while (start >= 0 && /[\w$]/.test(code[start])) start -= 1;
+  return { word: code.slice(start + 1, end + 1), start: start + 1 };
 }
 
 /**
- * Masks comments safely across HTML/Vue/Svelte/Astro and JS/TS/CSS/SCSS files.
- * In HTML-template files, only masks HTML comments in markup and applies
- * string-aware JS/CSS comment masking strictly inside <script> and <style> blocks,
- * preventing attributes like accept="image/*" from corrupting subsequent code.
+ * Masks source without changing its length or line breaks. Returns two views:
+ * - masked: comments blanked, strings and regex literals kept
+ * - code:   comments, string text, and regex literals blanked (safe for bracket matching)
  */
-export function maskComments(content, ext) {
-  if (HTML_TEMPLATE_EXTS.has(ext)) {
-    // 1. Mask HTML comments everywhere outside script/style (and preserve newlines)
-    let out = content.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\n]/g, ' '));
-    // 2. Mask JS/CSS comments strictly inside <script> and <style> blocks
-    out = out.replace(/(<(script|style)\b[^>]*>)([\s\S]*?)(<\/\2>)/gi, (_, open, tag, body, close) => {
-      const allowLine = tag.toLowerCase() === 'script' || /lang\s*=\s*["'](?:scss|sass|less)["']/i.test(open);
-      return open + maskCodeComments(body, allowLine) + close;
-    });
-    return out;
+function maskSource(src, { js, lineComments, jsx = false }) {
+  const masked = src.split('');
+  const code = src.split('');
+  const blank = (arr, from, to) => {
+    for (let k = from; k < to; k += 1) if (src[k] !== '\n') arr[k] = ' ';
+  };
+  const readTemplate = (from) => {
+    let k = from;
+    while (k < src.length) {
+      if (src[k] === '\\') k += 2;
+      else if (src[k] === '`') return { end: k + 1, open: false };
+      else if (src[k] === '$' && src[k + 1] === '{') return { end: k + 2, open: true };
+      else k += 1;
+    }
+    return { end: src.length, open: false };
+  };
+  const readRegex = (from) => {
+    let inClass = false;
+    for (let k = from + 1; k < src.length && src[k] !== '\n'; k += 1) {
+      if (src[k] === '\\') k += 1;
+      else if (src[k] === '[') inClass = true;
+      else if (src[k] === ']') inClass = false;
+      else if (src[k] === '/' && !inClass) return k + 1;
+    }
+    return -1;
+  };
+  const regexCanStart = (last) => {
+    if (last < 0) return true;
+    const ch = src[last];
+    if ('(,=:[!&|?{;+-*%~^'.includes(ch)) return true;
+    if (ch === '>' && src[last - 1] === '=') return true;
+    return /[\w$]/.test(ch) && REGEX_PREV_WORDS.has(wordEndingAt(src, last).word);
+  };
+
+  const templateStack = [];
+  let braceDepth = 0;
+  let last = -1; // last significant character outside comments
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    const next = src[i + 1];
+
+    if (ch === '/' && next === '*') {
+      const close = src.indexOf('*/', i + 2);
+      const end = close === -1 ? src.length : close + 2;
+      blank(masked, i, end);
+      blank(code, i, end);
+      i = end;
+    } else if (lineComments && ch === '/' && next === '/' && (js || src[i - 1] !== ':')) {
+      const newline = src.indexOf('\n', i);
+      const end = newline === -1 ? src.length : newline;
+      blank(masked, i, end);
+      blank(code, i, end);
+      i = end;
+    } else if (jsx && ch === "'" && /[A-Za-z]/.test(src[i - 1] || '') && !REGEX_PREV_WORDS.has(wordEndingAt(src, i - 1).word)) {
+      last = i; // apostrophe in JSX text ("Don't"), not a string
+      i += 1;
+    } else if (ch === '"' || ch === "'") {
+      let end = i + 1;
+      while (end < src.length && src[end] !== ch && src[end] !== '\n') end += src[end] === '\\' ? 2 : 1;
+      if (src[end] === ch) end += 1;
+      end = Math.min(end, src.length);
+      blank(code, i, end);
+      last = end - 1;
+      i = end;
+    } else if (js && (ch === '`' || (ch === '}' && templateStack.length > 0 && templateStack[templateStack.length - 1] === braceDepth))) {
+      if (ch === '}') templateStack.pop();
+      const { end, open } = readTemplate(i + 1);
+      blank(code, i, end);
+      if (open) templateStack.push(braceDepth);
+      last = open ? end - 1 : i;
+      i = end;
+    } else if (js && ch === '/' && regexCanStart(last)) {
+      const end = readRegex(i);
+      if (end === -1) {
+        last = i;
+        i += 1;
+      } else {
+        blank(code, i, end);
+        last = i;
+        i = end;
+      }
+    } else {
+      if (ch === '{') braceDepth += 1;
+      else if (ch === '}') braceDepth -= 1;
+      if (!/\s/.test(ch)) last = i;
+      i += 1;
+    }
   }
-  const allowLine = JS_LIKE_EXTS.has(ext) || ext === '.scss' || ext === '.less';
-  return maskCodeComments(content, allowLine);
+  return { masked: masked.join(''), code: code.join('') };
+}
+
+const toBlank = (text) => text.replace(/[^\n]/g, ' ');
+
+/** Blanks top-level Vue blocks other than template/script/style (docs, i18n, ...), in one forward pass. */
+function blankVueCustomBlocks(source) {
+  const openRe = /^<([a-z][\w-]*)\b[^>]*>/gim;
+  const unclosed = new Set();
+  let out = '';
+  let pos = 0;
+  let m;
+  while ((m = openRe.exec(source)) !== null) {
+    const tag = m[1].toLowerCase();
+    if (unclosed.has(tag)) continue;
+    const close = source.indexOf(`\n</${m[1]}`, m.index + m[0].length - 1);
+    if (close === -1) {
+      unclosed.add(tag);
+      continue;
+    }
+    if (!/^(?:template|script|style)$/.test(tag)) {
+      out += source.slice(pos, m.index) + toBlank(source.slice(m.index, close));
+      pos = close;
+    }
+    openRe.lastIndex = close + 1;
+  }
+  return out + source.slice(pos);
+}
+
+/**
+ * Splits a file into the views the rules need:
+ * - masked: full file, comments (and Vue custom blocks such as <docs>) blanked
+ * - code:   JS/TS only, with strings/regex blanked too (bracket-safe)
+ * - styles: CSS only
+ * - markup: tags only
+ */
+function analyzeSource(content, ext) {
+  if (!HTML_TEMPLATE_EXTS.has(ext)) {
+    const js = JS_LIKE_EXTS.has(ext);
+    const { masked, code } = maskSource(content, { js, lineComments: js || ext !== '.css', jsx: ext === '.jsx' || ext === '.tsx' });
+    return {
+      masked,
+      code: js ? code : '',
+      styles: js ? '' : masked,
+      markup: ext === '.jsx' || ext === '.tsx' ? masked : '',
+    };
+  }
+
+  let source = content.replace(/<!--[\s\S]*?-->/g, toBlank);
+  if (ext === '.vue') {
+    source = blankVueCustomBlocks(source);
+  }
+
+  let masked = '';
+  let code = '';
+  let styles = '';
+  let markup = '';
+  let pos = 0;
+  const push = (text, { asMasked = text, asCode = toBlank(text), asStyles = toBlank(text), asMarkup = toBlank(text) } = {}) => {
+    masked += asMasked;
+    code += asCode;
+    styles += asStyles;
+    markup += asMarkup;
+  };
+  const frontmatter = ext === '.astro' ? /^---\r?\n[\s\S]*?\n---/.exec(source) : null;
+  if (frontmatter) {
+    const view = maskSource(frontmatter[0], { js: true, lineComments: true });
+    push(frontmatter[0], { asMasked: view.masked, asCode: view.code });
+    pos = frontmatter[0].length;
+  }
+  const blockRe = /(<(script|style)\b[^>]*>)([\s\S]*?)(<\/\2\s*>)/gi;
+  blockRe.lastIndex = pos;
+  let m;
+  while ((m = blockRe.exec(source)) !== null) {
+    const [whole, open, tag, body, close] = m;
+    const before = source.slice(pos, m.index);
+    push(before, { asMarkup: before });
+    const js = tag.toLowerCase() === 'script';
+    const view = maskSource(body, { js, lineComments: js || /lang\s*=\s*["'](?:scss|sass|less)["']/i.test(open) });
+    push(open);
+    push(body, js ? { asMasked: view.masked, asCode: view.code } : { asMasked: view.masked, asStyles: view.masked });
+    push(close);
+    pos = m.index + whole.length;
+  }
+  const rest = source.slice(pos);
+  push(rest, { asMarkup: rest });
+  return { masked, code, styles, markup };
+}
+
+export function maskComments(content, ext) {
+  return analyzeSource(content, ext).masked;
 }
 
 function makeFinding({ id, severity, file, line, message, fix, built = false }) {
@@ -196,19 +308,6 @@ function makeFinding({ id, severity, file, line, message, fix, built = false }) 
 function hasUnwrappedFr(valueStr) {
   const withoutSafeMinmax = valueStr.replace(/minmax\(\s*0(?:px|%|rem|em)?\s*,\s*[^)]+\)/gi, 'SAFE_TRACK');
   return /(?:^|[\s,_(/])\d*\.?\d+fr(?=$|[\s,_)/;])/i.test(withoutSafeMinmax);
-}
-
-function findMatchingBrace(str, openBraceIdx) {
-  let depth = 0;
-  for (let i = openBraceIdx; i < str.length; i += 1) {
-    const ch = str[i];
-    if (ch === '{') depth += 1;
-    else if (ch === '}') {
-      depth -= 1;
-      if (depth === 0) return i;
-    }
-  }
-  return -1;
 }
 
 function findMatchingParen(str, openParenIdx) {
@@ -224,143 +323,248 @@ function findMatchingParen(str, openParenIdx) {
   return -1;
 }
 
-/**
- * Checks whether a CSS position: sticky match is directly inside an @media block
- * (e.g., responsive switch from fixed -> sticky on the same element), which is NOT
- * sticky-inside-fixed nesting.
- */
-function isStickyDirectlyInMediaOverride(masked, stickyIdx) {
+const OPENER_OF = { ')': '(', ']': '[', '}': '{' };
+
+function matchBack(code, closeIdx) {
   let depth = 0;
-  for (let i = stickyIdx - 1; i >= 0; i -= 1) {
-    const ch = masked[i];
-    if (ch === '}') depth += 1;
-    else if (ch === '{') {
-      if (depth === 0) {
-        const beforeBrace = masked.slice(Math.max(0, i - 160), i);
-        // Look at the selector/at-rule right before this opening brace
-        const lastHeader = beforeBrace.split(/[;{}]/).pop() || '';
-        return /@media\b/i.test(lastHeader);
-      }
+  for (let i = closeIdx; i >= 0; i -= 1) {
+    if (OPENER_OF[code[i]]) depth += 1;
+    else if ('([{'.includes(code[i])) {
       depth -= 1;
+      if (depth === 0) return i;
     }
+  }
+  return -1;
+}
+
+/** Start of the parameter list whose header ends at `end` (just before "{" or "=>"), allowing a TS return type. */
+function findParamListStart(code, end) {
+  if (code[end] === ')') return matchBack(code, end);
+  let depth = 0;
+  for (let i = end; i >= 0 && end - i < 400; i -= 1) {
+    const ch = code[i];
+    if (ch === '>' && code[i - 1] === '=') {
+      i -= 1;
+    } else if (')]}>'.includes(ch)) {
+      depth += 1;
+    } else if ('([{<'.includes(ch)) {
+      if (depth === 0) return -1;
+      depth -= 1;
+    } else if (depth === 0) {
+      if (ch === ';' || ch === '=' || ch === '\n') return -1;
+      if (ch === ':') {
+        const prev = skipSpaceBack(code, i - 1);
+        return i !== end && code[prev] === ')' ? matchBack(code, prev) : -1;
+      }
+    }
+  }
+  return -1;
+}
+
+/** Moves left from a parameter list over a generic list, name, and `async`/`function` keywords. */
+function headerStartFrom(code, paramsStart) {
+  let i = skipSpaceBack(code, paramsStart - 1);
+  if (code[i] === '>' && code[i - 1] !== '=') {
+    const open = code.lastIndexOf('<', i);
+    if (open !== -1) i = skipSpaceBack(code, open - 1);
+  }
+  let start = paramsStart;
+  let first = '';
+  for (let n = 0; n < 3; n += 1) {
+    if (code[i] === '*') i = skipSpaceBack(code, i - 1);
+    const { word, start: wordStart } = wordEndingAt(code, i);
+    if (!word) break;
+    if (n === 0) first = word;
+    else if (word !== 'async' && word !== 'function') break;
+    start = wordStart;
+    i = skipSpaceBack(code, wordStart - 1);
+  }
+  return { start, first, beforeFirst: first ? wordEndingAt(code, i).word : '' };
+}
+
+function functionFromArrow(code, arrowIdx, bodyStart) {
+  const end = skipSpaceBack(code, arrowIdx - 1);
+  const params = findParamListStart(code, end);
+  let start = params === -1 ? wordEndingAt(code, end).start : params;
+  const before = skipSpaceBack(code, start - 1);
+  const { word, start: wordStart } = wordEndingAt(code, before);
+  if (word === 'async') start = wordStart;
+  return { bodyStart, headerStart: start };
+}
+
+function functionFromBrace(code, braceIdx) {
+  const end = skipSpaceBack(code, braceIdx - 1);
+  if (end < 0) return null;
+  if (code[end] === '>' && code[end - 1] === '=') return functionFromArrow(code, end - 1, braceIdx + 1);
+  if (/^(?:else|try|do|finally|static)$/.test(wordEndingAt(code, end).word)) return null;
+  const params = findParamListStart(code, end);
+  if (params === -1) return null;
+  const { start, first, beforeFirst } = headerStartFrom(code, params);
+  if (/^(?:if|for|while|switch|catch|with)$/.test(first)) return null;
+  if (first === 'await' && beforeFirst === 'for') return null;
+  return { bodyStart: braceIdx + 1, headerStart: start };
+}
+
+/** True when a newline really ends a statement (not a continued expression). */
+function isStatementBreak(code, newlineIdx) {
+  const prev = skipSpaceBack(code, newlineIdx);
+  let next = newlineIdx;
+  while (next < code.length && /\s/.test(code[next])) next += 1;
+  if (prev < 0) return true;
+  if (code[prev] === '>' && code[prev - 1] === '=') return false;
+  return !'=(,[{&|?:+-*.<!'.includes(code[prev]) && !'.?:&|+*)]},='.includes(code[next] || ' ');
+}
+
+/** Innermost function (block-bodied or expression arrow) that contains idx, or null at top level. */
+function enclosingFunction(code, idx) {
+  let pastStatement = false;
+  for (let i = idx - 1; i >= 0; i -= 1) {
+    const ch = code[i];
+    if (OPENER_OF[ch]) {
+      i = matchBack(code, i);
+      if (i === -1) return null;
+    } else if (ch === '{') {
+      const fn = functionFromBrace(code, i);
+      if (fn) return fn;
+      pastStatement = false;
+    } else if (ch === '(' || ch === '[') {
+      pastStatement = false;
+    } else if (ch === ';' || ch === ',' || (ch === '\n' && isStatementBreak(code, i))) {
+      pastStatement = true;
+    } else if (ch === '>' && code[i - 1] === '=' && !pastStatement) {
+      return functionFromArrow(code, i - 1, i + 1);
+    }
+  }
+  return null;
+}
+
+/** Is idx still inside the expression being awaited (so it runs before the await suspends)? */
+function isInsideAwaitOperand(code, operandStart, idx) {
+  let depth = 0;
+  for (let i = operandStart; i < idx; i += 1) {
+    const ch = code[i];
+    if ('([{'.includes(ch)) depth += 1;
+    else if (OPENER_OF[ch]) {
+      depth -= 1;
+      if (depth < 0) return false;
+    } else if (depth === 0) {
+      if (ch === ';' || ch === ',' || ch === '?' || ch === ':') return false;
+      if ((ch === '&' || ch === '|') && code[i + 1] === ch) return false;
+      if (ch === '\n' && isStatementBreak(code, i)) return false;
+    }
+  }
+  return true;
+}
+
+function hasAwaitAtLevel(code, fn, from, to, isCounted) {
+  const awaitRe = /\bawait\b/g;
+  awaitRe.lastIndex = from;
+  let m;
+  while ((m = awaitRe.exec(code)) !== null && m.index < to) {
+    if (!isCounted(m.index + m[0].length)) continue;
+    const owner = enclosingFunction(code, m.index);
+    if (owner && fn && owner.bodyStart === fn.bodyStart) return true;
   }
   return false;
 }
 
-/**
- * Scans JS/TS content for:
- * 1. Assigned window.open(..., 'noopener' | 'noreferrer') which always returns null per HTML spec.
- * 2. await before navigator.clipboard.writeText() or window.open() in async functions,
- *    arrows (including async()=> and multiline params), TS return-typed arrows/methods,
- *    or Vue/class method shorthand (excluding nested event handler assignments).
- * 3. .then(...) callbacks calling window.open() or navigator.clipboard.writeText().
- */
-function findAsyncActivationTraps(masked, lines, file) {
-  if (!masked.includes('window.open') && !masked.includes('clipboard.writeText')) {
-    return [];
+/** Name of the call that receives the function starting at headerStart as an argument. */
+function receivingCall(code, headerStart) {
+  let i = skipSpaceBack(code, headerStart - 1);
+  if (code[i] !== '(' && code[i] !== ',') return null;
+  while (i >= 0 && code[i] !== '(') {
+    if (OPENER_OF[code[i]]) i = matchBack(code, i);
+    else if (code[i] === '{' || code[i] === '[' || code[i] === ';') return null;
+    i -= 1;
   }
-  const findings = [];
+  if (i < 0) return null;
+  const m = /(\.?)\s*([\w$]+)\s*(?:<[^<>()]*>)?\s*$/.exec(code.slice(Math.max(0, i - 80), i));
+  return m ? { name: m[2], isMethod: m[1] === '.' } : null;
+}
 
-  // 1. Broken pattern: capturing handle of window.open(..., 'noopener' | 'noreferrer')
-  const noopenerAssignRe = /\b(?:const|let|var)\s+\w+\s*=\s*window\.open\s*\([^;\n]{0,200}['"][^'"\n]{0,80}\b(?:noopener|noreferrer)\b[^'"\n]{0,80}['"]\s*\)/g;
-  let nm;
-  while ((nm = noopenerAssignRe.exec(masked)) !== null) {
-    const line = indexToLine(masked, nm.index);
+const PROMISE_CALLBACKS = new Set(['then', 'catch', 'finally']);
+// Callbacks that run as part of the surrounding code rather than from a new user gesture.
+const PASS_THROUGH_CALLBACKS = new Set([
+  'setTimeout', 'requestAnimationFrame', 'queueMicrotask', 'nextTick', 'forEach', 'map', 'Promise',
+]);
+
+/**
+ * W4. Reports:
+ * 1. a kept window.open(..., 'noopener' | 'noreferrer') handle, which is always null;
+ * 2. window.open() / clipboard.writeText() that runs after an await in the same function
+ *    (including an await inside its own arguments);
+ * 3. the same calls inside .then()/.catch()/.finally() callbacks.
+ * Handlers that start from a new user gesture are left alone, and so is
+ * `await navigator.clipboard.writeText(x)` when nothing was awaited before it.
+ */
+function findAsyncActivationTraps(masked, code, lines, file) {
+  const findings = [];
+  const callRe = /\b(?:navigator\s*\??\.\s*clipboard\s*\??\.\s*writeText|window\s*\.\s*open)\s*\(/g;
+  let m;
+  while ((m = callRe.exec(code)) !== null) {
+    const callIdx = m.index;
+    const open = callIdx + m[0].length - 1;
+    const close = findMatchingParen(code, open);
+    if (close === -1) continue;
+    const line = indexToLine(masked, callIdx);
     if (isSuppressedAtLine(lines, line)) continue;
+    const isClipboard = m[0].includes('clipboard');
+
+    if (!isClipboard && /(?:^|[^=!<>])=\s*$/.test(code.slice(Math.max(0, callIdx - 40), callIdx))
+      && /['"`][^'"`]*\b(?:noopener|noreferrer)\b[^'"`]*['"`]\s*,?\s*$/.test(masked.slice(open + 1, close))) {
+      findings.push(makeFinding({
+        id: 'W4',
+        severity: 'error',
+        file,
+        line,
+        message: 'window.open() with "noopener" or "noreferrer" always returns null per HTML spec, so the saved handle can never be navigated.',
+        fix: 'Call const popup = window.open("", "_blank"); without "noopener"/"noreferrer", then immediately set if (popup) popup.opener = null.',
+      }));
+      continue;
+    }
+
+    let reason = null;
+    let probe = callIdx;
+    for (let hop = 0; hop < 6 && !reason; hop += 1) {
+      const fn = enclosingFunction(code, probe);
+      if (!fn) break;
+      const at = probe;
+      if (hop === 0 && hasAwaitAtLevel(code, fn, open, close, () => true)) reason = 'await';
+      else if (hasAwaitAtLevel(code, fn, fn.bodyStart, at, (operand) => !isInsideAwaitOperand(code, operand, at))) reason = 'await';
+      if (reason) break;
+      const receiver = receivingCall(code, fn.headerStart);
+      if (receiver && receiver.isMethod && PROMISE_CALLBACKS.has(receiver.name)) reason = 'then';
+      else if (!receiver || !PASS_THROUGH_CALLBACKS.has(receiver.name)) break;
+      probe = fn.headerStart;
+    }
+    if (!reason) continue;
+
+    const api = isClipboard ? 'navigator.clipboard.writeText()' : 'window.open()';
     findings.push(makeFinding({
       id: 'W4',
-      severity: 'error',
+      severity: 'warn',
       file,
       line,
-      message: 'window.open() with "noopener" or "noreferrer" always returns null per HTML spec; subsequent popup.location navigation will never run.',
-      fix: 'Call const popup = window.open("", "_blank"); without "noopener"/"noreferrer", then immediately set if (popup) popup.opener = null.',
+      message: reason === 'await'
+        ? `${api} runs after an await in the same function; Safari/WebKit drops user activation once the gesture window expires or on older iOS.`
+        : `${api} runs inside a promise callback; Safari/WebKit may drop user activation across async promise chains.`,
+      fix: isClipboard
+        ? 'Call navigator.clipboard.write([new ClipboardItem({ "text/plain": blobPromise })]) synchronously inside the click handler.'
+        : 'Call const popup = window.open("", "_blank"); if (popup) popup.opener = null; synchronously first, then assign popup.location.href.',
     }));
   }
-
-  // 2. Async blocks: async function, async()=>{, multiline params, TS return types, method shorthand
-  const asyncHeaderRe = /\basync(?:\s+function\b[^{;]{0,220}|\s+\w+\s*\([^)]{0,240}\)(?:\s*:\s*[^{=;]{1,120})?|\s*\([^)]{0,240}\)(?:\s*:\s*[^={;]{1,120})?\s*=>|\s+\w+\s*=>)\s*\{/g;
-  let match;
-  while ((match = asyncHeaderRe.exec(masked)) !== null) {
-    const startBrace = match.index + match[0].length - 1;
-    const endBrace = findMatchingBrace(masked, startBrace);
-    if (endBrace === -1) continue;
-
-    const body = masked.slice(startBrace + 1, endBrace);
-    const awaitMatch = /\bawait\b/.exec(body);
-    if (!awaitMatch) continue;
-
-    const afterAwaitOffset = startBrace + 1 + awaitMatch.index + awaitMatch[0].length;
-    const afterAwait = body.slice(awaitMatch.index + awaitMatch[0].length);
-    const restrictedRe = /\b(?:navigator\.clipboard\.writeText|window\.open)\s*\(/g;
-    let callMatch;
-    while ((callMatch = restrictedRe.exec(afterAwait)) !== null) {
-      // Skip if this call sits inside a nested event listener/handler registered after await
-      const lineStart = afterAwait.lastIndexOf('\n', callMatch.index) + 1;
-      const prefixOnLine = afterAwait.slice(lineStart, callMatch.index);
-      if (/(?:\.on\w+\s*=|addEventListener\s*\([^)]*,)\s*(?:async\s*)?(?:\([^)]*\)|\w+)?\s*(?:=>|function\b)/.test(prefixOnLine)) {
-        continue;
-      }
-
-      const absIdx = afterAwaitOffset + callMatch.index;
-      const line = indexToLine(masked, absIdx);
-      if (isSuppressedAtLine(lines, line)) continue;
-      const api = callMatch[0].includes('clipboard') ? 'navigator.clipboard.writeText()' : 'window.open()';
-      findings.push(makeFinding({
-        id: 'W4',
-        severity: 'warn',
-        file,
-        line,
-        message: `${api} called after await inside async block; Safari/WebKit drops user activation once the gesture window expires or on older iOS.`,
-        fix: api.includes('clipboard')
-          ? 'Call navigator.clipboard.write([new ClipboardItem({ "text/plain": blobPromise })]) synchronously inside the click handler.'
-          : 'Call const popup = window.open("", "_blank"); if (popup) popup.opener = null; synchronously before await, then assign popup.location.href.',
-      }));
-    }
-  }
-
-  // 3. Promise .then(...) invoking window.open or navigator.clipboard.writeText
-  const thenRe = /\.then\s*\(/g;
-  let tm;
-  while ((tm = thenRe.exec(masked)) !== null) {
-    const openParen = tm.index + tm[0].length - 1;
-    const closeParen = findMatchingParen(masked, openParen);
-    if (closeParen === -1) continue;
-    const thenBody = masked.slice(openParen + 1, closeParen);
-    const restrictedRe = /\b(?:navigator\.clipboard\.writeText|window\.open)\s*\(/g;
-    let cm;
-    while ((cm = restrictedRe.exec(thenBody)) !== null) {
-      const absIdx = openParen + 1 + cm.index;
-      const line = indexToLine(masked, absIdx);
-      if (isSuppressedAtLine(lines, line)) continue;
-      const api = cm[0].includes('clipboard') ? 'navigator.clipboard.writeText()' : 'window.open()';
-      findings.push(makeFinding({
-        id: 'W4',
-        severity: 'warn',
-        file,
-        line,
-        message: `${api} called inside .then() callback; Safari/WebKit may drop user activation across async promise chains.`,
-        fix: api.includes('clipboard')
-          ? 'Pass the Promise directly into new ClipboardItem({ "text/plain": blobPromise }) inside a synchronous navigator.clipboard.write() call.'
-          : 'Open const popup = window.open("", "_blank"); if (popup) popup.opener = null; synchronously before the Promise chain, then set popup.location.href.',
-      }));
-    }
-  }
-
   return findings;
 }
 
 /**
- * Detects regex lookbehind (?<= or (?<! in JS/TS/built JS without firing on
- * ordinary prose or HTML markup.
+ * V5. A plain search for "(?<=" / "(?<!" is deliberate: minified bundles put regexes right after
+ * `return` or `=>`, where matching a whole regex literal misses them. Named groups "(?<name>" do not match.
  */
 function findLookbehindTraps(masked, lines, file, built) {
-  if (!masked.includes('(?<=') && !masked.includes('(?<!')) {
-    return [];
-  }
   const findings = [];
-  const regexLiteralRe = /(?:^|[=(,:!&|?\[{;\s])\/(?![*/])(?:\\.|[^/\\\n]){0,200}\(\?<[=!](?:\\.|[^/\\\n]){0,200}\/[dgimsuvy]*/gm;
+  const re = /\(\?<[=!]/g;
   let m;
-  while ((m = regexLiteralRe.exec(masked)) !== null) {
+  while ((m = re.exec(masked)) !== null) {
     const line = indexToLine(masked, m.index);
     if (isSuppressedAtLine(lines, line)) continue;
     findings.push(makeFinding({
@@ -369,22 +573,8 @@ function findLookbehindTraps(masked, lines, file, built) {
       file,
       line,
       built,
-      message: 'Regex lookbehind ((?<= / (?<!) causes a parse-time SyntaxError on Safari <= 16.3.',
+      message: 'Regex lookbehind ((?<= / (?<!) throws SyntaxError on Safari <= 16.3 (at parse time when it is a regex literal).',
       fix: 'Rewrite using capturing groups or string operations if Safari <= 16.3 is in scope, or confirm Safari 16.4+ baseline (--min-safari 16.4).',
-    }));
-  }
-  const regExpCtorRe = /\bnew\s+RegExp\s*\(\s*(['"`])(?:\\.|(?!\1)[^\\\n]){0,200}\(\?<[=!]/g;
-  while ((m = regExpCtorRe.exec(masked)) !== null) {
-    const line = indexToLine(masked, m.index);
-    if (isSuppressedAtLine(lines, line)) continue;
-    findings.push(makeFinding({
-      id: 'V5',
-      severity: 'error',
-      file,
-      line,
-      built,
-      message: 'Dynamic RegExp with lookbehind ((?<= / (?<!) throws SyntaxError on Safari <= 16.3.',
-      fix: 'Rewrite without lookbehind or guard with try/catch fallback when Safari <= 16.3 is supported.',
     }));
   }
   return findings;
@@ -393,6 +583,7 @@ function findLookbehindTraps(masked, lines, file, built) {
 function findUnpaddedDateTraps(masked, lines, file, built) {
   if (!masked.includes('Date')) return [];
   const findings = [];
+  const fix = 'Use numeric new Date(year, monthIndex, day), which is local midnight in every engine. Do NOT zero-pad to date-only "YYYY-MM-DD", which parses as UTC midnight.';
   const unpaddedDateRe = /\b(?:new\s+Date|Date\.parse)\s*\(\s*(['"`])(\d{4}-(?:\d-\d{1,2}|\d{2}-\d)(?:[T\s][^'"`]*)?)\1\s*\)/g;
   let m;
   while ((m = unpaddedDateRe.exec(masked)) !== null) {
@@ -404,28 +595,224 @@ function findUnpaddedDateTraps(masked, lines, file, built) {
       file,
       line,
       built,
-      message: `Unpadded date string "${m[2]}" parses as local midnight in Chrome/V8 but returns Invalid Date in WebKit <= 18.5 (verified 17.0–18.5; fixed in WebKit 26.0).`,
-      fix: 'Use numeric new Date(year, monthIndex, day) (preserves local midnight) or explicit local timestamp "YYYY-MM-DDT00:00:00". Do NOT zero-pad to date-only "YYYY-MM-DD", which shifts to UTC midnight.',
+      message: `Unpadded date string "${m[2]}" is local time in Chrome/V8, Invalid Date in WebKit 17.0–18.5, and UTC in one 26.0 build (matches Chrome from 26.4).`,
+      fix,
+    }));
+  }
+  if (built) return findings;
+
+  const templateDateRe = /\b(?:new\s+Date|Date\.parse)\s*\(\s*`\$\{[^`}]+\}-\$\{[^`}]+\}-\$\{[^`}]+\}[^`]*`\s*\)/g;
+  while ((m = templateDateRe.exec(masked)) !== null) {
+    if (/pad|slice\(\s*-2|format/i.test(m[0])) continue;
+    const line = indexToLine(masked, m.index);
+    if (isSuppressedAtLine(lines, line)) continue;
+    findings.push(makeFinding({
+      id: 'W3',
+      severity: 'warn',
+      file,
+      line,
+      message: 'Date built from a `${y}-${m}-${d}` template becomes an unpadded string when month or day is below 10; WebKit 17.0–18.5 returns Invalid Date.',
+      fix,
     }));
   }
   return findings;
 }
 
-function firstFixedOverlayIndex(masked, isMarkup) {
-  const candidates = [];
-  const cssFixed = /\bposition\s*:\s*fixed\b/.exec(masked);
-  if (cssFixed) candidates.push(cssFixed.index);
-  const applyFixed = /@apply\b[^;\n]{0,300}\bfixed\b/.exec(masked);
-  if (applyFixed) candidates.push(applyFixed.index);
-  if (isMarkup) {
-    const classFixed = /(?::?class|className)\s*=\s*(?:"[^">]{0,500}\bfixed\b[^">]{0,500}"|'[^'>]{0,500}\bfixed\b[^'>]{0,500}'|\{[^}>]{0,300}['"][^'"]{0,120}\bfixed\b[^'"]{0,120}['"][^}>]{0,300}\})/.exec(masked);
-    if (classFixed) candidates.push(classFixed.index);
+/** Tailwind-style token without variants or the important marker: "md:!fixed" -> "fixed". */
+function baseToken(token) {
+  return token.slice(token.lastIndexOf(':') + 1).replace(/^!|!$/g, '');
+}
+
+const FULL_HEIGHT_TOKENS = new Set(['h-screen', 'max-h-screen']);
+
+function traitsFromTokens(tokens) {
+  const base = new Set(tokens.map(baseToken));
+  return {
+    fixed: base.has('fixed'),
+    sticky: base.has('sticky'),
+    full: [...FULL_HEIGHT_TOKENS].some((t) => base.has(t)),
+    minFull: base.has('min-h-screen'),
+    centered: base.has('-translate-y-1/2'),
+    hiddenX: base.has('overflow-x-hidden'),
+  };
+}
+
+function traitsFromDeclaration(text) {
+  if (text.startsWith('@apply')) return traitsFromTokens(text.slice(6).trim().split(/\s+/));
+  return {
+    fixed: /^position\s*:\s*fixed\b/i.test(text),
+    sticky: /^position\s*:\s*(?:-webkit-)?sticky\b/i.test(text),
+    full: /^(?:max-)?height\s*:\s*100vh\b/i.test(text),
+    minFull: /^min-height\s*:\s*100vh\b/i.test(text),
+    centered: /^transform\s*:.*(?:translateY\(\s*-50%|translate\([^)]*,\s*-50%)/i.test(text),
+    hiddenX: /^overflow-x\s*:\s*hidden\b/i.test(text),
+  };
+}
+
+/** Minimal nested CSS/SCSS reader: one entry per declaration with its full selectors. */
+function readCssDeclarations(css) {
+  const declarations = [];
+  const stack = [{ selectors: [] }];
+  let start = 0;
+  const flush = (end) => {
+    const raw = css.slice(start, end);
+    const text = raw.trim();
+    const { selectors } = stack[stack.length - 1];
+    if (text && selectors.length > 0) {
+      declarations.push({ index: start + raw.indexOf(text[0]), selectors, traits: traitsFromDeclaration(text) });
+    }
+  };
+  for (let i = 0; i < css.length; i += 1) {
+    const ch = css[i];
+    if (ch === '"' || ch === "'") {
+      const close = css.indexOf(ch, i + 1);
+      if (close === -1) break;
+      i = close;
+    } else if (ch === '#' && css[i + 1] === '{') {
+      const close = css.indexOf('}', i);
+      if (close === -1) break;
+      i = close;
+    } else if (ch === '{') {
+      const header = css.slice(start, i).trim().replace(/\s+/g, ' ');
+      const parents = stack[stack.length - 1].selectors;
+      let selectors = parents;
+      if (!header.startsWith('@')) {
+        selectors = header.split(',').map((s) => s.trim()).filter(Boolean).flatMap((s) => {
+          if (parents.length === 0) return [s];
+          return parents.map((p) => (s.includes('&') ? s.replaceAll('&', p) : `${p} ${s}`));
+        });
+      }
+      stack.push({ selectors });
+      start = i + 1;
+    } else if (ch === ';') {
+      flush(i);
+      start = i + 1;
+    } else if (ch === '}') {
+      flush(i);
+      if (stack.length > 1) stack.pop();
+      start = i + 1;
+    }
   }
-  return candidates.length > 0 ? Math.min(...candidates) : -1;
+  return declarations;
+}
+
+/** Does selector describe something inside ancestor (descendant, child, or BEM-style part)? */
+function isSelectorInside(selector, ancestor) {
+  for (let at = selector.indexOf(ancestor); at !== -1; at = selector.indexOf(ancestor, at + 1)) {
+    if (at > 0 && selector[at - 1] !== ' ') continue;
+    if (/^(?: (?![+~])|>|__|-(?!-))/.test(selector.slice(at + ancestor.length))) return true;
+  }
+  return false;
+}
+
+const VOID_TAGS = new Set([
+  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'source', 'track', 'wbr',
+]);
+
+function readClassTokens(attrs) {
+  const tokens = [];
+  const attrRe = /(^|\s)(:|v-bind:)?class(?:Name)?\s*=\s*(?:"([^"]*)"|'([^']*)'|(\{[\s\S]*))/g;
+  let m;
+  while ((m = attrRe.exec(attrs)) !== null) {
+    const isExpression = Boolean(m[2]) || m[5] !== undefined;
+    const value = m[3] ?? m[4] ?? m[5];
+    if (!isExpression) {
+      tokens.push(...value.split(/\s+/));
+      continue;
+    }
+    for (const s of value.matchAll(/'([^']*)'|"([^"]*)"|`([^`]*)`/g)) tokens.push(...(s[1] ?? s[2] ?? s[3]).split(/\s+/));
+    for (const key of value.matchAll(/[{,]\s*([\w-]+)\s*:/g)) tokens.push(key[1]);
+    if (m[5] !== undefined) break;
+  }
+  return tokens.filter(Boolean);
+}
+
+/** Walks tags and returns elements with their traits and the traits of their ancestors. */
+function readElements(markup, declarations) {
+  const styleRules = declarations.flatMap((d) => d.selectors.map((selector) => {
+    const compound = selector.split(/[\s>+~]+/).pop() || '';
+    if (compound.includes('::')) return null;
+    const classes = [...compound.matchAll(/\.([\w-]+)/g)].map((c) => c[1]);
+    const tag = (/^[a-z][\w-]*/i.exec(compound) || [''])[0].toLowerCase();
+    return classes.length > 0 || tag ? { classes, tag, declaration: d } : null;
+  })).filter((r) => r && Object.values(r.declaration.traits).some(Boolean));
+
+  const elements = [];
+  const stack = [];
+  const tagRe = /<(\/?)([A-Za-z][\w.-]*)((?:"[^"]*"|'[^']*'|\{(?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*\}|[^'"{}>])*?)(\/?)>/g;
+  let m;
+  while ((m = tagRe.exec(markup)) !== null) {
+    const [, closing, name, attrs, selfClosing] = m;
+    if (closing) {
+      const at = stack.findLastIndex((e) => e.name === name);
+      if (at !== -1) stack.length = at;
+      continue;
+    }
+    const tokens = readClassTokens(attrs);
+    const traits = traitsFromTokens(tokens);
+    const inline = /(?:^|\s)style\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(attrs);
+    for (const part of (inline ? inline[1] ?? inline[2] : '').split(';')) {
+      for (const [k, v] of Object.entries(traitsFromDeclaration(part.trim()))) traits[k] = traits[k] || v;
+    }
+    const fromStyle = [];
+    for (const rule of styleRules) {
+      if (rule.tag && rule.tag !== name.toLowerCase()) continue;
+      if (!rule.classes.every((c) => tokens.includes(c))) continue;
+      fromStyle.push(rule.declaration);
+      for (const [k, v] of Object.entries(rule.declaration.traits)) if (v && k !== 'full' && k !== 'minFull') traits[k] = true;
+    }
+    const classAt = attrs.search(/(?:^|\s):?class/);
+    const element = {
+      name,
+      index: m.index + (classAt === -1 ? 0 : m[0].indexOf(attrs) + classAt + 1),
+      traits,
+      fromStyle,
+      ancestors: [...stack],
+    };
+    elements.push(element);
+    if (!selfClosing && !VOID_TAGS.has(name.toLowerCase())) stack.push(element);
+  }
+  return elements;
+}
+
+/** Positions of layout traps that need nesting information: V1, M1, and M3. */
+function findNestingTraps(markup, styles) {
+  const declarations = styles ? readCssDeclarations(styles) : [];
+  const elements = markup ? readElements(markup, declarations) : [];
+  const hits = { V1: new Set(), M1: new Set(), M3: new Set() };
+  const selectorsWith = (trait) => declarations.filter((d) => d.traits[trait]).flatMap((d) => d.selectors);
+  const fixedSelectors = selectorsWith('fixed');
+  const centeredSelectors = selectorsWith('centered');
+  const hiddenSelectors = selectorsWith('hiddenX');
+  const insideAny = (d, list) => d.selectors.some((s) => list.some((a) => isSelectorInside(s, a)));
+  const sameAs = (d, list) => d.selectors.some((s) => list.includes(s));
+
+  for (const d of declarations) {
+    if (d.traits.sticky && insideAny(d, fixedSelectors)) hits.V1.add(d.index);
+    if (d.traits.sticky && insideAny(d, hiddenSelectors)) hits.M3.add(d.index);
+    if (d.traits.full && (sameAs(d, fixedSelectors) || sameAs(d, centeredSelectors) || insideAny(d, fixedSelectors))) hits.M1.add(d.index);
+    if (d.traits.minFull && sameAs(d, fixedSelectors)) hits.M1.add(d.index);
+  }
+  for (const el of elements) {
+    const hasAncestor = (trait) => el.ancestors.some((a) => a.traits[trait]);
+    if (el.traits.sticky && hasAncestor('fixed')) hits.V1.add(el.index);
+    if (el.traits.sticky && hasAncestor('hiddenX')) hits.M3.add(el.index);
+    const inOverlay = el.traits.fixed || hasAncestor('fixed');
+    if (el.traits.full && (inOverlay || el.traits.centered)) hits.M1.add(el.index);
+    if (el.traits.minFull && el.traits.fixed) hits.M1.add(el.index);
+    for (const d of el.fromStyle) {
+      if (d.traits.full && (inOverlay || el.traits.centered)) hits.M1.add(d.index);
+      if (d.traits.minFull && el.traits.fixed) hits.M1.add(d.index);
+    }
+  }
+  return hits;
 }
 
 function isCookieDeletion(expr) {
-  return /\b1970\b/.test(expr) || /\bmax-age\s*=\s*(?:0|-)\b/i.test(expr) || /\bexpires\s*=\s*0\b/i.test(expr);
+  return /\b1970\b/.test(expr)
+    || /\bnew\s+Date\s*\(\s*0\s*\)/.test(expr)
+    || /\bmax-age\s*=\s*(?:0(?![\d.])|-)/i.test(expr)
+    || /\bexpires\s*=\s*0\b/i.test(expr);
 }
 
 export function scanContent(content, filePath, options = {}) {
@@ -436,11 +823,12 @@ export function scanContent(content, filePath, options = {}) {
 
   const ext = path.extname(filePath).toLowerCase();
   const lines = content.split('\n');
-  const masked = built ? content : maskComments(content, ext);
+  const views = built ? { masked: content, code: '', styles: '', markup: '' } : analyzeSource(content, ext);
+  const { masked, code } = views;
   const findings = [];
 
   const checkLegacy163 = minSafariVersion < 1604;
-  const checkPre26 = minSafariVersion < 2600;
+  const checkUnpaddedDate = minSafariVersion < 2604; // builds labelled 26.0 disagree; 26.4+ match Chrome
 
   // V4: @media range syntax in CSS or built CSS
   if (checkLegacy163 && (CSS_LIKE_EXTS.has(ext) || (built && ext === '.css'))) {
@@ -467,7 +855,7 @@ export function scanContent(content, filePath, options = {}) {
   }
 
   // W3: Unpadded new Date('2026-3-5') in BOTH source JS/TS and built JS bundles
-  if (checkPre26 && (JS_LIKE_EXTS.has(ext) || (built && ['.js', '.mjs', '.cjs'].includes(ext)))) {
+  if (checkUnpaddedDate && (JS_LIKE_EXTS.has(ext) || (built && ['.js', '.mjs', '.cjs'].includes(ext)))) {
     findings.push(...findUnpaddedDateTraps(masked, lines, filePath, built));
   }
 
@@ -475,35 +863,28 @@ export function scanContent(content, filePath, options = {}) {
     return findings;
   }
 
-  // V1: sticky inside fixed overlay (avoid false positives when sticky precedes fixed in markup or is an @media override on same selector)
-  if ((MARKUP_EXTS.has(ext) || CSS_LIKE_EXTS.has(ext)) && masked.includes('sticky')) {
-    const firstFixedIdx = firstFixedOverlayIndex(masked, MARKUP_EXTS.has(ext));
-    if (firstFixedIdx !== -1) {
-      const stickyRe = /\bposition\s*:\s*sticky\b|@apply\b[^;\n]{0,300}\bsticky\b|(?::?class|className)\s*=\s*["'][^"'>]{0,500}\bsticky\b[^"'>]{0,500}["']/g;
-      let m;
-      while ((m = stickyRe.exec(masked)) !== null) {
-        // In markup, a sticky header appearing BEFORE any fixed dropdown cannot be inside that fixed container
-        if (MARKUP_EXTS.has(ext) && m.index < firstFixedIdx) continue;
-        // In CSS/SCSS, @media (...) { position: sticky; } inside a fixed rule switches the same element responsively
-        if (m[0].startsWith('position') && isStickyDirectlyInMediaOverride(masked, m.index)) continue;
-        const line = indexToLine(masked, m.index);
-        if (isSuppressedAtLine(lines, line)) continue;
-        findings.push(makeFinding({
-          id: 'V1',
-          severity: 'warn',
-          file: filePath,
-          line,
-          message: 'sticky element appears after fixed positioning; iOS 26 WebKit can fail to paint sticky inside fixed overlays after deep scroll (DOM geometry checks still report visible).',
-          fix: 'If an inner body container scrolls, replace sticky with relative (and shrink-0 in flex-col). Otherwise verify on real iOS 26 after deep background scroll.',
-        }));
-      }
-    }
+  const nesting = /sticky|100vh|-screen/.test(masked)
+    ? findNestingTraps(views.markup, views.styles)
+    : { V1: new Set(), M1: new Set(), M3: new Set() };
+
+  // V1: sticky nested inside a fixed overlay (by tag nesting in markup, by selector in CSS)
+  for (const index of nesting.V1) {
+    const line = indexToLine(masked, index);
+    if (isSuppressedAtLine(lines, line)) continue;
+    findings.push(makeFinding({
+      id: 'V1',
+      severity: 'warn',
+      file: filePath,
+      line,
+      message: 'sticky element inside a fixed overlay; iOS 26 WebKit can fail to paint it after deep scroll (DOM geometry checks still report visible).',
+      fix: 'If an inner body container scrolls, replace sticky with relative (and shrink-0 in flex-col). Otherwise verify on real iOS 26 after deep background scroll.',
+    }));
   }
 
   // V3: UA parsing matching OS X_Y without Version/ check
   if (JS_LIKE_EXTS.has(ext)) {
     const uaOsRe = /(?:CPU\s*(?:\(\?:)?iPhone\s*\)?\s*OS|\\bOS\s+|OS\s*\(\\d\+\)_|OS\s+\(\\d\+\)_)/g;
-    if (!/\bVersion\\\//.test(masked) && !/Version\//.test(masked)) {
+    if (!/Version\\?\//.test(masked)) {
       let m;
       while ((m = uaOsRe.exec(masked)) !== null) {
         const line = indexToLine(masked, m.index);
@@ -541,8 +922,8 @@ export function scanContent(content, filePath, options = {}) {
   if (JS_LIKE_EXTS.has(ext) && /\bvisualViewport\b/.test(masked)) {
     const aliasMatch = masked.match(/\b(?:const|let|var)\s+(\w+)\s*=\s*(?:window\.)?visualViewport\b/);
     const vvIdent = aliasMatch ? `(?:visualViewport|${aliasMatch[1]})` : 'visualViewport';
-    const vvResizeRe = new RegExp(`\\b${vvIdent}\\??\\.addEventListener\\s*\\(\\s*['"]resize['"]`, 'g');
-    const vvScrollRe = new RegExp(`\\b${vvIdent}\\??\\.(?:addEventListener\\s*\\(\\s*['"]scroll['"]|onscroll\\b)`);
+    const vvResizeRe = new RegExp(`\\b${vvIdent}[?!]?\\.addEventListener\\s*\\(\\s*['"]resize['"]`, 'g');
+    const vvScrollRe = new RegExp(`\\b${vvIdent}[?!]?\\.(?:addEventListener\\s*\\(\\s*['"]scroll['"]|onscroll\\b)`);
     const hasVvScroll = vvScrollRe.test(masked) || /for\s*\([^)]*['"]scroll['"][^)]*\)/.test(masked);
     if (!hasVvScroll) {
       let m;
@@ -563,25 +944,22 @@ export function scanContent(content, filePath, options = {}) {
 
   // W2: iPhone + iPad UA check (any order, regex or .includes) missing maxTouchPoints
   if (JS_LIKE_EXTS.has(ext) && /iphone/i.test(masked) && /ipad/i.test(masked) && !/\bmaxTouchPoints\b/.test(masked)) {
-    const iosRegexRe = /\/(?![*/])(?:\\.|[^/\n]){1,120}\//g;
+    const iosRegexRe = /\/[^/\n]*(?:iphone[^/\n]*ipad|ipad[^/\n]*iphone)[^/\n]*\//gi;
     let m;
     while ((m = iosRegexRe.exec(masked)) !== null) {
-      const lit = m[0];
-      if (/iphone/i.test(lit) && /ipad/i.test(lit)) {
-        const line = indexToLine(masked, m.index);
-        if (isSuppressedAtLine(lines, line)) continue;
-        findings.push(makeFinding({
-          id: 'W2',
-          severity: 'warn',
-          file: filePath,
-          line,
-          message: 'iOS UA regex matches iPhone/iPad without checking maxTouchPoints; iPadOS 13+ desktop mode reports Macintosh.',
-          fix: 'Include (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1) so iPadOS traffic and telemetry are not missed.',
-        }));
-      }
+      const line = indexToLine(masked, m.index);
+      if (isSuppressedAtLine(lines, line)) continue;
+      findings.push(makeFinding({
+        id: 'W2',
+        severity: 'warn',
+        file: filePath,
+        line,
+        message: 'iOS UA regex matches iPhone/iPad without checking maxTouchPoints; iPadOS 13+ desktop mode reports Macintosh.',
+        fix: 'Include (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1) so iPadOS traffic and telemetry are not missed.',
+      }));
     }
-    const includesIphoneRe = /\.(?:includes|indexOf)\s*\(\s*['"]iPhone['"]\s*\)/g;
-    if (/\.(?:includes|indexOf)\s*\(\s*['"]iPad['"]\s*\)/.test(masked)) {
+    const includesIphoneRe = /\.(?:includes|indexOf)\s*\(\s*['"]iPhone['"]\s*\)/gi;
+    if (/\.(?:includes|indexOf)\s*\(\s*['"]iPad['"]\s*\)/i.test(masked)) {
       while ((m = includesIphoneRe.exec(masked)) !== null) {
         const line = indexToLine(masked, m.index);
         if (isSuppressedAtLine(lines, line)) continue;
@@ -599,7 +977,7 @@ export function scanContent(content, filePath, options = {}) {
 
   // W4: Broken window.open(..., 'noopener'|'noreferrer') handle + async user activation traps
   if (JS_LIKE_EXTS.has(ext)) {
-    findings.push(...findAsyncActivationTraps(masked, lines, filePath));
+    findings.push(...findAsyncActivationTraps(masked, code, lines, filePath));
   }
 
   // W6: document.cookie with >7d max-age, dynamic max-age/expires, or cookie-builder variable (excluding cookie deletions like 1970 / max-age=0)
@@ -629,7 +1007,7 @@ export function scanContent(content, filePath, options = {}) {
         continue;
       }
 
-      if (/\bmax-age\s*=\s*\$\{|\bexpires\s*=/i.test(rhs)) {
+      if (/\bmax-age\s*=\s*(?:\$\{|['"`]\s*\+)|\bexpires\s*=/i.test(rhs)) {
         findings.push(makeFinding({
           id: 'W6',
           severity: 'warn',
@@ -662,26 +1040,18 @@ export function scanContent(content, filePath, options = {}) {
     }
   }
 
-  // M1: 100vh / h-screen paired with real fixed positioning (@apply, CSS, static/bound class) or vertical-center translate
-  if ((CSS_LIKE_EXTS.has(ext) || MARKUP_EXTS.has(ext)) && (masked.includes('100vh') || masked.includes('h-screen'))) {
-    const hasOverlayOrCenterTransform = firstFixedOverlayIndex(masked, MARKUP_EXTS.has(ext)) !== -1
-      || /\btranslateY\s*\(\s*-50%|\btranslate\s*\([^)]{0,40},-50%|-translate-y-1\/2/.test(masked);
-    if (hasOverlayOrCenterTransform) {
-      const vhRe = /(?:(?:height|min-height|max-height)\s*:\s*100vh\b|@apply\b[^;\n]{0,300}\b(?:min-)?h-screen\b|(?::?class|className)\s*=\s*(?:"[^">]{0,500}\b(?:min-)?h-screen\b[^">]{0,500}"|'[^'>]{0,500}\b(?:min-)?h-screen\b[^'>]{0,500}'|\{[^}>]{0,300}['"][^'"]{0,120}\b(?:min-)?h-screen\b[^'"]{0,120}['"][^}>]{0,300}\}))/gi;
-      let m;
-      while ((m = vhRe.exec(masked)) !== null) {
-        const line = indexToLine(masked, m.index);
-        if (isSuppressedAtLine(lines, line)) continue;
-        findings.push(makeFinding({
-          id: 'M1',
-          severity: 'warn',
-          file: filePath,
-          line,
-          message: '100vh / h-screen in a fixed or centered overlay reflects collapsed-toolbar height and clips headers/CTAs on iOS Safari.',
-          fix: 'Use position: fixed; inset: 0 for backdrops and dvh/svh for panel heights (with explicit width: 100% on flex-centered panels).',
-        }));
-      }
-    }
+  // M1: 100vh / h-screen on or inside a fixed overlay, or on a vertically centered box
+  for (const index of nesting.M1) {
+    const line = indexToLine(masked, index);
+    if (isSuppressedAtLine(lines, line)) continue;
+    findings.push(makeFinding({
+      id: 'M1',
+      severity: 'warn',
+      file: filePath,
+      line,
+      message: '100vh / h-screen in a fixed or centered overlay reflects collapsed-toolbar height and clips headers/CTAs on iOS Safari.',
+      fix: 'Use position: fixed; inset: 0 for backdrops and dvh/svh for panel heights (with explicit width: 100% on flex-centered panels).',
+    }));
   }
 
   // M2: window.addEventListener('resize', ...) inspecting callback body (not masked by unrelated file-level innerWidth)
@@ -710,25 +1080,23 @@ export function scanContent(content, filePath, options = {}) {
     }
   }
 
-  // M3: overflow-x: hidden co-located with sticky (affects both Chromium and WebKit)
-  if ((CSS_LIKE_EXTS.has(ext) || MARKUP_EXTS.has(ext)) && masked.includes('sticky') && masked.includes('overflow-x')) {
-    const hasSticky = /\bposition\s*:\s*sticky\b|@apply\b[^;\n]{0,300}\bsticky\b|(?::?class|className)\s*=\s*["'][^"'>]{0,500}\bsticky\b/.test(masked);
-    if (hasSticky) {
-      const overflowXHiddenRe = /\boverflow-x\s*:\s*hidden\b|@apply\b[^;\n]{0,300}\boverflow-x-hidden\b|(?::?class|className)\s*=\s*["'][^"'>]{0,500}\boverflow-x-hidden\b[^"'>]{0,500}["']/gi;
-      let m;
-      while ((m = overflowXHiddenRe.exec(masked)) !== null) {
-        const line = indexToLine(masked, m.index);
-        if (isSuppressedAtLine(lines, line)) continue;
-        findings.push(makeFinding({
-          id: 'M3',
-          severity: 'warn',
-          file: filePath,
-          line,
-          message: 'overflow-x: hidden co-located with sticky; if it wraps a sticky descendant, overflow-y implicitly becomes auto and disables sticky in both Chromium and WebKit.',
-          fix: 'Fix the overflowing child (minmax(0, 1fr) / min-width: 0) or replace with overflow-x: clip (Safari 16.0+).',
-        }));
-      }
-    }
+  // M3: overflow-x: hidden around sticky (affects both Chromium and WebKit).
+  // Markup files use real nesting; standalone CSS cannot see nesting, so it falls back to co-location.
+  const m3Indexes = new Set(nesting.M3);
+  if (CSS_LIKE_EXTS.has(ext) && !MARKUP_EXTS.has(ext) && /\bposition\s*:\s*(?:-webkit-)?sticky\b|@apply\b[^;\n]{0,300}\bsticky\b/.test(masked)) {
+    for (const hit of masked.matchAll(/\boverflow-x\s*:\s*hidden\b|@apply\b[^;\n]{0,300}\boverflow-x-hidden\b/gi)) m3Indexes.add(hit.index);
+  }
+  for (const index of m3Indexes) {
+    const line = indexToLine(masked, index);
+    if (isSuppressedAtLine(lines, line)) continue;
+    findings.push(makeFinding({
+      id: 'M3',
+      severity: 'warn',
+      file: filePath,
+      line,
+      message: 'sticky combined with overflow-x: hidden; on an ancestor, overflow-y implicitly becomes auto and disables sticky in both Chromium and WebKit.',
+      fix: 'Fix the overflowing child (minmax(0, 1fr) / min-width: 0) or replace with overflow-x: clip (Safari 16.0+).',
+    }));
   }
 
   // M4: Bare 1fr in CSS grid-template-columns or Tailwind grid-cols-[...] (affects both Chromium and WebKit)
@@ -814,6 +1182,7 @@ export function collectFiles(targetPath, { built = false, maxFiles = 5000, maxBy
   const resolved = path.resolve(targetPath);
   const files = [];
   const skipped = { large: 0, limit: 0, error: 0 };
+  const ignoredDirs = [];
 
   if (!fs.existsSync(resolved)) {
     throw new Error(`Target path does not exist: ${targetPath}`);
@@ -825,7 +1194,7 @@ export function collectFiles(targetPath, { built = false, maxFiles = 5000, maxBy
       if (stat.size <= maxBytes) files.push(resolved);
       else skipped.large += 1;
     }
-    return { files, skipped };
+    return { files, skipped, ignoredDirs };
   }
 
   function walk(dir) {
@@ -842,10 +1211,15 @@ export function collectFiles(targetPath, { built = false, maxFiles = 5000, maxBy
         return;
       }
       const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
+      if (entry.isSymbolicLink()) {
+        ignoredDirs.push(`${path.relative(process.cwd(), full) || full} (symlink)`);
+      } else if (entry.isDirectory()) {
         if (entry.name === 'node_modules' || entry.name === '.git') continue;
         if (!built) {
-          if (DEFAULT_IGNORE_DIRS.has(entry.name)) continue;
+          if (DEFAULT_IGNORE_DIRS.has(entry.name)) {
+            ignoredDirs.push(path.relative(process.cwd(), full) || full);
+            continue;
+          }
           if (entry.name.startsWith('.') && entry.name !== '.well-known') continue;
         }
         walk(full);
@@ -866,7 +1240,7 @@ export function collectFiles(targetPath, { built = false, maxFiles = 5000, maxBy
   }
 
   walk(resolved);
-  return { files, skipped };
+  return { files, skipped, ignoredDirs };
 }
 
 export async function checkUrlReferrerPolicy(rawUrl, { env = process.env, fetchImpl = fetch, timeoutMs = 10_000 } = {}) {
@@ -876,19 +1250,27 @@ export async function checkUrlReferrerPolicy(rawUrl, { env = process.env, fetchI
   } catch {
     throw new Error(`Invalid --check-url "${rawUrl}".`);
   }
-  if (!['http:', 'https:'].includes(parsed.protocol)) {
-    throw new Error(`Unsupported protocol "${parsed.protocol}" for --check-url.`);
-  }
-  const guard = isHostAllowed(parsed.hostname, env);
-  if (!guard.allowed) {
-    throw new Error(guard.reason);
-  }
 
-  const res = await fetchImpl(parsed.toString(), {
-    method: 'GET',
-    redirect: 'follow',
-    signal: AbortSignal.timeout(timeoutMs),
-  });
+  // Redirects are followed by hand so every hop passes the same host guard.
+  let res;
+  for (let hop = 0; ; hop += 1) {
+    if (!['http:', 'https:'].includes(parsed.protocol)) {
+      throw new Error(`Unsupported protocol "${parsed.protocol}" for --check-url.`);
+    }
+    const guard = isHostAllowed(parsed.hostname, env);
+    if (!guard.allowed) {
+      throw new Error(guard.reason);
+    }
+    res = await fetchImpl(parsed.toString(), {
+      method: 'GET',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const location = res.status >= 300 && res.status < 400 ? res.headers.get('location') : null;
+    if (!location) break;
+    if (hop >= 5) throw new Error(`Too many redirects for --check-url "${rawUrl}".`);
+    parsed = new URL(location, parsed);
+  }
 
   const policy = res.headers.get('referrer-policy');
   const findings = [];
@@ -902,15 +1284,21 @@ export async function checkUrlReferrerPolicy(rawUrl, { env = process.env, fetchI
       fix: 'Send "Referrer-Policy: strict-origin-when-cross-origin" on HTML document responses and pass referrerPolicy explicitly on same-origin fetch().',
     }));
   } else {
-    const normalized = policy.trim().toLowerCase();
-    const restrictive = new Set(['no-referrer', 'origin', 'origin-when-cross-origin', 'strict-origin']);
+    // A comma-separated header is a fallback list: the last policy the browser knows wins.
+    const known = new Set([
+      'no-referrer', 'no-referrer-when-downgrade', 'same-origin', 'origin', 'strict-origin',
+      'origin-when-cross-origin', 'strict-origin-when-cross-origin', 'unsafe-url',
+    ]);
+    const normalized = policy.toLowerCase().split(',').map((p) => p.trim()).filter((p) => known.has(p)).pop();
+    // origin-when-cross-origin still sends the full URL on same-origin requests, so it is not listed.
+    const restrictive = new Set(['no-referrer', 'origin', 'strict-origin']);
     if (restrictive.has(normalized)) {
       findings.push(makeFinding({
         id: 'V2',
         severity: 'warn',
         file: parsed.toString(),
         line: 0,
-        message: `Referrer-Policy is "${policy.trim()}", which strips paths from same-origin Referer headers (verify this does not break Referer-based security checks).`,
+        message: `Referrer-Policy is "${policy.trim()}", which strips the path (or the whole Referer) from same-origin requests (verify this does not break Referer-based security checks).`,
         fix: 'Use "strict-origin-when-cross-origin" if same-origin API requests require full-path Referer.',
       }));
     }
@@ -979,32 +1367,31 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, { 
   const allFindings = [];
   let scannedFiles = 0;
   const totalSkipped = { large: 0, limit: 0, error: 0 };
+  const ignoredDirs = [];
+  const emptyTargets = [];
 
-  for (const target of args.targets) {
-    const { files, skipped } = collectFiles(target, { built: false, maxFiles: args.maxFiles, maxBytes: args.maxBytes });
-    totalSkipped.large += skipped.large;
-    totalSkipped.limit += skipped.limit;
-    totalSkipped.error += skipped.error;
-    for (const file of files) {
+  const scanTarget = (target, built) => {
+    const collected = collectFiles(target, { built, maxFiles: args.maxFiles, maxBytes: args.maxBytes });
+    totalSkipped.large += collected.skipped.large;
+    totalSkipped.limit += collected.skipped.limit;
+    totalSkipped.error += collected.skipped.error;
+    ignoredDirs.push(...collected.ignoredDirs);
+    if (collected.files.length === 0) emptyTargets.push(target);
+    for (const file of collected.files) {
+      let content;
+      try {
+        content = fs.readFileSync(file, 'utf8');
+      } catch {
+        totalSkipped.error += 1;
+        continue;
+      }
       scannedFiles += 1;
-      const content = fs.readFileSync(file, 'utf8');
       const rel = path.relative(process.cwd(), file) || file;
-      allFindings.push(...scanContent(content, rel, { minSafariVersion, built: false }));
+      allFindings.push(...scanContent(content, rel, { minSafariVersion, built }));
     }
-  }
-
-  for (const builtTarget of args.built) {
-    const { files, skipped } = collectFiles(builtTarget, { built: true, maxFiles: args.maxFiles, maxBytes: args.maxBytes });
-    totalSkipped.large += skipped.large;
-    totalSkipped.limit += skipped.limit;
-    totalSkipped.error += skipped.error;
-    for (const file of files) {
-      scannedFiles += 1;
-      const content = fs.readFileSync(file, 'utf8');
-      const rel = path.relative(process.cwd(), file) || file;
-      allFindings.push(...scanContent(content, rel, { minSafariVersion, built: true }));
-    }
-  }
+  };
+  for (const target of args.targets) scanTarget(target, false);
+  for (const target of args.built) scanTarget(target, true);
 
   const urlChecks = [];
   for (const url of args.checkUrls) {
@@ -1015,7 +1402,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, { 
 
   const counts = { error: 0, warn: 0 };
   for (const f of allFindings) counts[f.severity] = (counts[f.severity] || 0) + 1;
-  const incomplete = totalSkipped.large > 0 || totalSkipped.limit > 0 || totalSkipped.error > 0;
+  const incomplete = totalSkipped.large > 0 || totalSkipped.limit > 0 || totalSkipped.error > 0 || emptyTargets.length > 0;
 
   if (args.json) {
     log(JSON.stringify({
@@ -1023,6 +1410,8 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, { 
       scannedFiles,
       incomplete,
       skipped: totalSkipped,
+      emptyTargets,
+      ignoredDirs,
       urlChecks,
       counts,
       findings: allFindings,
@@ -1032,14 +1421,20 @@ export async function runCli(argv = process.argv.slice(2), env = process.env, { 
     for (const u of urlChecks) {
       log(`  [URL] ${u.url} -> HTTP ${u.status} | Referrer-Policy: ${u.referrerPolicy || '(missing)'}`);
     }
-    if (incomplete) {
+    if (ignoredDirs.length > 0) {
+      log(`  [NOTE] Not scanned by default: ${ignoredDirs.join(', ')}. Pass a path directly to scan it.`);
+    }
+    if (emptyTargets.length > 0) {
+      log(`  [INCOMPLETE] No scannable files in: ${emptyTargets.join(', ')} (wrong path, or not built yet?). Exiting non-zero unless --fail-on never.`);
+    }
+    if (totalSkipped.large + totalSkipped.limit + totalSkipped.error > 0) {
       log(`  [INCOMPLETE] Scan skipped files (max-files-hit=${totalSkipped.limit}, oversized=${totalSkipped.large}, read-errors=${totalSkipped.error}). Exiting non-zero unless --fail-on never.`);
     }
     if (allFindings.length === 0) {
       if (incomplete) {
-        log('  [WARN] 0 findings in scanned subset, but some files were skipped.');
+        log('  [WARN] 0 findings, but the scan was incomplete.');
       } else {
-        log('  [OK] No guarded silent traps detected.');
+        log('  [OK] No known trap patterns matched (heuristic scan; not proof that the code is safe).');
       }
     } else {
       for (const f of allFindings) {
