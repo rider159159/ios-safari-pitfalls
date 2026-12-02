@@ -8,7 +8,9 @@
     :root { color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
     body { margin: 0; padding: 1rem; max-width: 760px; margin-inline: auto; line-height: 1.5; }
     .card { border: 1px solid color-mix(in srgb, currentColor 20%, transparent); border-radius: 10px; padding: 1rem; margin: 1rem 0; }
+    .warn { border: 1px solid #d97706; background: color-mix(in srgb, #f59e0b 16%, transparent); border-radius: 8px; padding: 0.75rem; margin: 0.5rem 0; font-size: 0.9rem; }
     button, input { font-size: 16px; padding: 0.45rem 0.7rem; border-radius: 6px; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
     pre { padding: 0.75rem; border-radius: 6px; background: color-mix(in srgb, currentColor 8%, transparent); overflow-x: auto; font-size: 13px; }
     .row { display: flex; gap: 0.5rem; flex-wrap: wrap; margin: 0.5rem 0; }
   </style>
@@ -18,12 +20,17 @@
   <h1>W3 / W4 / W5 — Safari JS Silent Traps</h1>
 
   <div class="card">
-    <h2>W3 — Unpadded <code>new Date('2026-3-5')</code> (WebKit 17.4–18.4 fails; 26.0+ &amp; Chrome pass)</h2>
+    <h2>W3 — Unpadded <code>new Date('2026-3-5')</code> &amp; the UTC midnight trap</h2>
+    <p><code>'2026-3-5'</code> fails on WebKit &lt;= 18.5 (verified 17.0–18.5; fixed in 26.0). Notice also how zero-padding to date-only <code>'2026-03-05'</code> shifts to <strong>UTC midnight</strong> instead of local midnight—use <code>new Date(2026, 2, 5)</code> or <code>'2026-03-05T00:00:00'</code>.</p>
     <pre id="w3-out">Running...</pre>
   </div>
 
   <div class="card">
-    <h2>W4 — Async <code>clipboard</code> &amp; <code>window.open</code> (and why <code>'noopener'</code> breaks navigation)</h2>
+    <h2>W4 — Async <code>clipboard</code> &amp; <code>window.open</code> (and why <code>'noopener'</code>/<code>'noreferrer'</code> break navigation)</h2>
+    <div id="https-banner" class="warn" style="display:none;">
+      <strong>Insecure context detected (<code>window.isSecureContext === false</code>):</strong>
+      You opened this page over plain HTTP on a non-localhost IP. Browsers disable <code>navigator.clipboard</code> on HTTP regardless of Safari user-activation rules—serve this repro over <strong>HTTPS</strong> (e.g., local TLS cert or tunnel) to test clipboard behavior on a real iPhone.
+    </div>
     <div class="row">
       <button id="w4-clip-broken">Broken (slow await): writeText()</button>
       <button id="w4-clip-safe">Safe: sync ClipboardItem(Promise)</button>
@@ -47,24 +54,41 @@
 
   <script>
     // W3
-    const samples = [
-      { input: '2026-3-5', note: 'Unpadded — Invalid Date in WebKit 17.4–18.4; OK in Chrome & WebKit 26+' },
-      { input: '2026-03-05', note: 'Zero-padded ISO date — safe' },
-      { input: '2026-03-15 12:00:00', note: 'Space separator — OK in WebKit 17.4–27.2; failed in older legacy WebKit' },
-      { input: '2026-03-15T12:00:00+08:00', note: 'Strict ISO 8601 — safe across all engines' },
+    const w3Cases = [
+      { label: "new Date('2026-3-5')", date: new Date('2026-3-5'), note: 'Invalid Date on WebKit 17.0–18.5; local midnight in Chrome & WebKit 26+' },
+      { label: "new Date('2026-03-05')", date: new Date('2026-03-05'), note: 'TRAP: UTC midnight (shifts date/hour in non-UTC timezones!)' },
+      { label: 'new Date(2026, 2, 5)', date: new Date(2026, 2, 5), note: 'SAFE: local midnight across all engines' },
+      { label: "new Date('2026-03-05T00:00:00')", date: new Date('2026-03-05T00:00:00'), note: 'SAFE: explicit local midnight ISO timestamp' },
     ];
-    const w3Results = samples.map(({ input, note }) => {
-      const d = new Date(input);
-      return { input, valid: !Number.isNaN(d.getTime()), parsed: String(d), note };
-    });
-    document.getElementById('w3-out').textContent = JSON.stringify(w3Results, null, 2);
+    document.getElementById('w3-out').textContent = JSON.stringify(
+      w3Cases.map(({ label, date, note }) => ({
+        expression: label,
+        valid: !Number.isNaN(date.getTime()),
+        localString: Number.isNaN(date.getTime()) ? 'Invalid Date' : date.toString(),
+        note,
+      })),
+      null,
+      2,
+    );
 
     // W4
     const w4Out = document.getElementById('w4-out');
     const delay = (ms) => new Promise((r) => setTimeout(r, ms));
     const targetUrl = `${location.href.split('#')[0]}#navigated-ok`;
+    const clipBrokenBtn = document.getElementById('w4-clip-broken');
+    const clipSafeBtn = document.getElementById('w4-clip-safe');
 
-    document.getElementById('w4-clip-broken').addEventListener('click', async () => {
+    if (!window.isSecureContext) {
+      document.getElementById('https-banner').style.display = 'block';
+      clipBrokenBtn.disabled = true;
+      clipSafeBtn.disabled = true;
+    }
+
+    clipBrokenBtn.addEventListener('click', async () => {
+      if (!window.isSecureContext || !navigator.clipboard) {
+        w4Out.textContent = 'Blocked: Clipboard API requires HTTPS or localhost (window.isSecureContext === false).';
+        return;
+      }
       w4Out.textContent = 'Waiting 5.5s to exceed WebKit clipboard gesture window...';
       try {
         await delay(5500);
@@ -75,9 +99,9 @@
       }
     });
 
-    document.getElementById('w4-clip-safe').addEventListener('click', () => {
-      if (typeof ClipboardItem === 'undefined' || !navigator.clipboard?.write) {
-        w4Out.textContent = 'ClipboardItem API unavailable in this context (requires HTTPS/localhost).';
+    clipSafeBtn.addEventListener('click', () => {
+      if (!window.isSecureContext || typeof ClipboardItem === 'undefined' || !navigator.clipboard?.write) {
+        w4Out.textContent = 'Blocked: ClipboardItem API requires HTTPS or localhost.';
         return;
       }
       const blobPromise = delay(150).then(() => new Blob(['safe-sync-clipboard-item'], { type: 'text/plain' }));
@@ -87,7 +111,7 @@
     });
 
     document.getElementById('w4-open-noopener').addEventListener('click', async () => {
-      // Passing 'noopener' returns null per HTML spec — cannot navigate the opened blank tab!
+      // Passing 'noopener' (or 'noreferrer') returns null per HTML spec — cannot navigate!
       const win = window.open('', '_blank', 'noopener');
       await delay(150);
       w4Out.textContent = win

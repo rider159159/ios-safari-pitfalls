@@ -10,7 +10,7 @@
 
 ## 为什么需要这个 Skill？
 
-1. **语法合法，但运行行为不同**：未补零日期 `new Date('2026-3-5')`（WebKit 17.4–18.4 返回 `Invalid Date`，Chrome 正常）、WebKit 26.x 省略 `Referrer-Policy`、Safari 点击 `<button>` 不转移焦点、ITP 7 天 / 24 小时限制，或对还需跳转的 `window.open()` 误加 `'noopener'`（按规范返回 `null`）。
+1. **语法合法，但运行行为不同**：未补零日期 `new Date('2026-3-5')`（WebKit <= 18.5 返回 `Invalid Date`，Chrome 正常；补零成 `'2026-03-05'` 会偏移为 UTC 午夜）、WebKit 26.x 省略 `Referrer-Policy`、Safari 点击 `<button>` 不转移焦点、ITP 7 天 / 24 小时限制，或对还需跳转的 `window.open()` 误加 `'noopener'` / `'noreferrer'`（按规范返回 `null`）。
 2. **构建工具链改写安全源码**：即便源码写 `@media (min-width: 768px)`，PostCSS / Tailwind CSS v4 打包后会编译成 `@media (width >= 768px)`，Safari 16.3 及以下直接忽略——必须扫描**打包产物**。
 3. **与兼容性工具明确分工**：新版 JS/CSS 语法与 Web API 兼容（如 `Set.union()`、RegExp `v`、CSS nesting、`Object.groupBy()`、`anchor-name`、`requestIdleCallback`）交给 `eslint-plugin-compat`、`es-check` 与 Stylelint 兼容插件配合 `browserslist`；本 Skill 专注工具查不到的**“语法合法但行为/绘制不同”**陷阱。
 4. **在 iOS 上看版本、不看浏览器品牌**：除欧盟等少数地区外，iPhone 上的 Chrome、Edge、Firefox 与 App 内置 WebView 底层均为 **WebKit**。
@@ -28,10 +28,10 @@
 | | `V5` | 正则后行断言 `(?<=...)` / `(?<!...)` 解析期抛出 `SyntaxError` | Safari <= 16.3 |
 | **Safari / WebKit** | `W1` | 软键盘仅缩 `visualViewport`（`interactive-widget` 正式版不支持，27.3 beta 支持） | iOS WebKit |
 | | `W2` | iPadOS 桌面模式 UA 上报 `Macintosh`，导致识别与采样遗漏 | iPadOS 13+ |
-| | `W3` | 未补零日期 `new Date('2026-3-5')` 返回 `Invalid Date`（Chrome 正常） | WebKit 17.4–18.4（26.0 正常） |
-| | `W4` | 异步 `clipboard` / `window.open()` 手势超时 + `window.open(..., 'noopener')` 返回 `null` | Safari / WebKit |
+| | `W3` | 未补零日期 `new Date('2026-3-5')` 返回 `Invalid Date`（改用 `new Date(y, m - 1, d)`，勿补零成 UTC 日期） | WebKit <= 18.5（26.0 正常） |
+| | `W4` | 异步 `clipboard` / `window.open()` 手势超时 + `window.open(..., 'noopener'\|'noreferrer')` 返回 `null` | Safari / WebKit |
 | | `W5` | 点击 `<button>`、`<a>`、checkbox 不转移焦点（`activeElement` 落回 `BODY`） | Safari（macOS/iOS） |
-| | `W6` | WebKit ITP 限制 JS `document.cookie` 与存储（使用 Safari 满 7 天；带链接参数 24 小时） | 全 WebKit |
+| | `W6` | WebKit ITP 分别限制 JS `document.cookie`（最长 7 天 / 链参 24 小时）与存储（使用 Safari 满 7 天） | 全 WebKit |
 | **跨浏览器 / 移动端** | `M1` | `100vh` 取地址栏收起高度 + 弹窗 `flex` 无显式宽度收缩 / `transform` 陷阱 | 移动端（iOS 最明显） |
 | | `M2` | 滚动收起地址栏触发仅高度变化的 `window.resize`（仅过滤宽度驱动逻辑） | 移动端 |
 | | `M3` | `overflow-x: hidden` 隐式触发 `overflow-y: auto`，静默破坏 `position: sticky` | Chromium 与 WebKit |

@@ -26,10 +26,10 @@
 | | `V5` | 정규식 후방탐색 `(?<=...)` / `(?<!...)` 파싱 시 `SyntaxError` | Safari <= 16.3 |
 | **Safari / WebKit** | `W1` | 가상 키보드가 `visualViewport`만 축소 (`interactive-widget` 안정판 미지원, 27.3 beta 지원) | iOS WebKit |
 | | `W2` | iPadOS 데스크톱 모드 UA가 `Macintosh`로 보고됨 | iPadOS 13+ |
-| | `W3` | 0-패딩 없는 `new Date('2026-3-5')`가 `Invalid Date` 반환 (Chrome 정상) | WebKit 17.4–18.4 (26.0 정상) |
-| | `W4` | 비동기 `clipboard` / `window.open()` 제스처 만료 + `window.open(..., 'noopener')`의 `null` 반환 | Safari / WebKit |
+| | `W3` | 0-패딩 없는 `new Date('2026-3-5')`가 `Invalid Date` (`new Date(y, m - 1, d)` 사용, UTC 자정 변환 주의) | WebKit <= 18.5 (26.0 정상) |
+| | `W4` | 비동기 `clipboard` / `window.open()` 제스처 만료 + `window.open(..., 'noopener'\|'noreferrer')`의 `null` 반환 | Safari / WebKit |
 | | `W5` | `<button>`·`<a>`·체크박스 클릭 시 포커스 이동 안 됨 (`activeElement` -> `BODY`) | Safari (macOS/iOS) |
-| | `W6` | WebKit ITP가 JS `document.cookie` 및 스토리지 제한 (Safari 사용 7일 / 링크 장식 24시간) | 전체 WebKit |
+| | `W6` | WebKit ITP가 JS `document.cookie` (최대 7일 / 링크 장식 24시간)와 스토리지 (Safari 사용 7일)를 각각 제한 | 전체 WebKit |
 | **크로스브라우저 / 모바일** | `M1` | `100vh` 주소창 축소 높이 기준 + 모달 `flex` 너비 축소·`transform` 함정 | 모바일 (iOS 두드러짐) |
 | | `M2` | 스크롤 시 주소창 축소로 높이 전용 `window.resize` 발화 (너비 의존 로직만 가드) | 모바일 |
 | | `M3` | `overflow-x: hidden`이 암묵적 `overflow-y: auto`를 유발해 `sticky` 무력화 | Chromium 및 WebKit |

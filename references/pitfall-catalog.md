@@ -52,9 +52,9 @@ Each entry documents a pattern that looks standard, passes linters, and silently
 
 - **Affected versions:** iOS 26+ Safari.
 - **Fixed in:** Intentional privacy/freeze change (not a bug to be reverted).
-- **Verification:** [WebKit Features in Safari 26.0](https://webkit.org/blog/17333/webkit-features-in-safari-26-0/) (shows `18_6` example) + production logs (also shows `18_7`) + empirical unit tests against Android WebView and macOS Safari UAs.
+- **Verification:** [WebKit Features in Safari 26.0](https://webkit.org/blog/17333/webkit-features-in-safari-26-0/) (shows `18_6` example) + production logs (also shows `18_7`) + unit tests against Android WebView and macOS Safari UAs.
 - **Symptom:** Parsing `OS (\d+)_(\d+)` buckets iOS 26+ Safari users as iOS 18.x. Meanwhile, iOS Chrome (`CriOS`), LINE, and Google App do **not** emit a `Version/X.Y` token.
-- **Pitfall in naive `Version/` parsing:** Reading `Version/` without first verifying the UA is an iOS device misidentifies **Android WebView** (`Version/4.0`) as `iOS 4.0` and **macOS Safari** (`Version/26.0`) as `iOS 26.0`!
+- **Pitfall in naive `Version/` parsing:** Reading `Version/` without first verifying the UA is an iOS device misidentifies **Android WebView** (`Version/4.0`) as `iOS 4.0` and **macOS Safari** (`Version/26.0`) as `iOS 26.0`.
 - **Safe:** Prefer feature detection first. When iOS version parsing is genuinely required:
   ```ts
   export function parseIosMajorMinor(ua: string, isIpadDesktop = false): string | null {
@@ -159,32 +159,28 @@ Each entry documents a pattern that looks standard, passes linters, and silently
 
 ---
 
-### W3. Unpadded `new Date('2026-3-5')` returns `Invalid Date`
+### W3. Unpadded `new Date('2026-3-5')` returns `Invalid Date` (and why zero-padding date-only strings shifts timezones)
 
-- **Affected versions:** WebKit 17.4–18.4 (and older WebKit).
-- **Fixed in:** WebKit 26.0 (empirically verified: returns valid Date on WebKit 26.0 & 27.2).
-- **Verification:** Empirically tested across Chromium 156 and 5 WebKit builds (`17.4`, `18.2`, `18.4`, `26.0`, `27.2`).
-- **Symptom:** Unpadded date strings such as `'2026-3-5'` (single-digit month or day, common from form inputs or backend string concatenation) parse cleanly in Chromium/V8, but return `Invalid Date` (`NaN`) on WebKit 17.4–18.4.
-- **Historical note:** `'2026-03-15 12:00:00'` (space separator) and `'2026-03-15T12:00:00+0800'` (non-colon offset) **already parse cleanly on WebKit 17.4–27.2**—only legacy pre-17 WebKit rejected them. Normalizing all backend timestamps to zero-padded ISO 8601 remains safest across all engines.
+- **Affected versions:** WebKit <= 18.5 (empirically verified failing on WebKit `17.0`, `17.4`, `18.2`, `18.4`, `18.5`).
+- **Fixed in:** WebKit 26.0 (empirically verified valid on WebKit `26.0` & `27.2`).
+- **Verification:** Empirically tested across Chromium 156 and 7 WebKit builds (`17.0`, `17.4`, `18.2`, `18.4`, `18.5`, `26.0`, `27.2`).
+- **Symptom:** Unpadded date strings such as `'2026-3-5'` (single-digit month or day) parse as **local midnight** in Chromium/V8, but silently return `Invalid Date` (`NaN`) in WebKit 17.0–18.5.
+- **Critical timezone trap in the naive fix:** Do **NOT** fix `'2026-3-5'` by zero-padding it to date-only `'2026-03-05'`! Per ECMAScript, date-only ISO strings (`YYYY-MM-DD`) parse as **UTC midnight** (`2026-03-05T00:00:00.000Z`), NOT local midnight—shifting by +8h in UTC+8 and turning March 5 into **March 4** in Western Hemisphere timezones!
+- **Note on space-separated & `+0800` dates:** `'2026-03-15 12:00:00'` and `'2026-03-15T12:00:00+0800'` already parse cleanly across all tested WebKit builds `17.0`–`27.2` (pre-17 WebKit was not tested).
 - **Wrong:**
   ```js
-  new Date('2026-3-5');     // Invalid Date in WebKit 17.4–18.4; valid in Chrome
-  new Date(`${y}-${m}-${d}`); // Breaks whenever m < 10 or d < 10
+  new Date('2026-3-5');    // Invalid Date in WebKit 17.0–18.5; local midnight in Chrome
+  new Date('2026-03-05');  // Parses as UTC midnight — shifts local date/time!
   ```
-- **Safe:**
+- **Safe (preserves local midnight across all engines):**
   ```js
-  export function parseIsoDateSafe(y, m, d) {
+  // Preferred: numeric constructor always uses local midnight
+  export function parseLocalYmd(y, m, d) {
     return new Date(Number(y), Number(m) - 1, Number(d));
   }
 
-  export function normalizeIsoDateString(input) {
-    return input
-      .trim()
-      .replace(/^(\d{4})-(\d{1,2})-(\d{1,2})/, (_, y, m, d) =>
-        `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`)
-      .replace(/^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})/, '$1T$2')
-      .replace(/([+-]\d{2})(\d{2})$/, '$1:$2');
-  }
+  // Or explicit local timestamp with time component (ISO without 'Z' is local time)
+  const localMidnight = new Date('2026-03-05T00:00:00');
   ```
 - **Repro:** `repro/w3-w4-w5-js-traps.html`.
 
@@ -195,14 +191,14 @@ Each entry documents a pattern that looks standard, passes linters, and silently
 - **Affected versions:** Safari / WebKit (strictest on older iOS; modern WebKit still expires activation after short windows).
 - **Fixed in:** Ongoing security model. Per WebKit source, modern WebKit keeps transient activation for ~5s on clipboard writes and propagates activation across `fetch` for up to ~10s, so fast fetches may succeed on current Safari—while slower APIs, `setTimeout`/chained promises, or older iOS versions still fail with `NotAllowedError` or blocked popups.
 - **Verification:** WebKit source inspection + empirical `window.open` testing on Chromium 156 & WebKit 27.2.
-- **Wrong (classic broken workaround — do NOT pass `'noopener'` when you need to navigate the handle):**
+- **Wrong (broken workaround — do NOT pass `'noopener'` or `'noreferrer'` when you need to navigate the handle):**
   ```js
-  // BROKEN in BOTH Chrome and Safari: 'noopener' forces window.open() to return null per HTML spec!
+  // BROKEN in BOTH Chrome and Safari: 'noopener' and 'noreferrer' force window.open() to return null!
   const popup = window.open('', '_blank', 'noopener');
   const url = await fetchTargetUrl();
   if (popup) popup.location.href = url; // NEVER RUNS — user is stranded on about:blank!
   ```
-- **Safe (`window.open`):** Open synchronously **without** `'noopener'`, immediately null out `popup.opener`, then navigate:
+- **Safe (`window.open`):** Open synchronously **without** `'noopener'` / `'noreferrer'`, immediately null out `popup.opener`, then navigate:
   ```js
   button.addEventListener('click', async () => {
     const popup = window.open('', '_blank');
@@ -224,7 +220,7 @@ Each entry documents a pattern that looks standard, passes linters, and silently
     navigator.clipboard.write([new ClipboardItem({ 'text/plain': textBlobPromise })]);
   });
   ```
-- **Repro:** `repro/w3-w4-w5-js-traps.html`.
+- **Repro:** `repro/w3-w4-w5-js-traps.html` *(requires HTTPS or `localhost` for Clipboard API)*.
 
 ---
 
@@ -241,15 +237,14 @@ Each entry documents a pattern that looks standard, passes linters, and silently
 
 ---
 
-### W6. WebKit ITP caps JS-set cookies and script-writable storage
+### W6. WebKit ITP caps JS-set cookies and script-writable storage (two distinct rules)
 
 - **Affected versions:** All Safari / iOS WebKit since ITP 2.1 / 2.3 (2019–present).
 - **Fixed in:** Intentional privacy policy.
 - **Verification:** WebKit Intelligent Tracking Prevention documentation.
-- **Exact rules:**
-  - **7-day rolling cap:** Applies to all script-writable storage (`document.cookie`, `localStorage`, `IndexedDB`, Service Worker caches) and counts **7 days of Safari use** without a user interaction on the site (not merely 7 calendar days with Safari unopened).
-  - **24-hour cap:** Applies to client-side `document.cookie` when the user arrives via cross-site **link decoration** (query parameters or fragment identifiers) from a domain classified by ITP as having tracking capabilities.
-  - **Home Screen web apps (PWAs):** Installed Home Screen apps maintain separate storage partitions and lifecycle from Safari browser tabs.
+- **Two separate caps (do not conflate them):**
+  1. **JS-set cookies (`document.cookie`)**: Capped to a **maximum 7-day expiry** from the moment `document.cookie` writes the cookie—and clamped to **24 hours** when the user arrives via cross-site link decoration from a domain classified by ITP as having tracking capabilities.
+  2. **Other script-writable storage (`localStorage`, `IndexedDB`, Service Worker caches)**: Evicted after **7 days of Safari use** without a user interaction on the site. Installed Home Screen web apps (PWAs) maintain separate storage partitions from Safari browser tabs.
 - **Safe:** Issue persistent auth/session/preference cookies from a first-party HTTP `Set-Cookie` response header (without third-party CNAME cloaking), and treat `localStorage`/`IndexedDB` as a volatile cache backed by server state.
 
 ---
@@ -338,10 +333,10 @@ Each entry documents a pattern that looks standard, passes linters, and silently
 
 ### M5. `-webkit-text-stroke` without `paint-order` + swipe-back `bfcache` freeze
 
-- **Affected versions:** Legacy engines lacking `paint-order` (note: `paint-order` is supported in WebKit 17.4+); all iOS Safari versions for `bfcache`.
-- **Fixed in:** `paint-order` in modern engines; `pageshow` (`event.persisted`) for `bfcache`.
-- **Verification:** Cross-engine bounding-box measurement (text-shadow) + WebKit `bfcache` docs.
-- **Text outline:** `-webkit-text-stroke` strokes centered on the glyph path; without `paint-order: stroke fill`, thick outlines cut into thin strokes (especially noticeable on CJK fonts). Where consistent cross-engine bounding boxes matter, use a 16-direction `text-shadow` outline.
+- **Affected versions:** Legacy engines lacking `paint-order` (note: `paint-order` has been supported since **iOS Safari 11** per MDN); all iOS Safari versions for `bfcache`.
+- **Fixed in:** `paint-order: stroke fill` (iOS Safari 11+); `pageshow` (`event.persisted`) for `bfcache`.
+- **Verification:** MDN BCD (`paint-order`) + cross-engine bounding-box measurement (`text-shadow`) + WebKit `bfcache` docs.
+- **Text outline:** `-webkit-text-stroke` strokes centered on the glyph path; without `paint-order: stroke fill`, thick outlines cut into thin strokes (especially noticeable on CJK fonts). Either declare `paint-order: stroke fill` or use a 16-direction `text-shadow` outline where identical cross-engine bounding boxes matter.
 - **Swipe-back `bfcache`:** iOS Safari aggressively restores pages from `bfcache` on edge-swipe back without re-firing `DOMContentLoaded` or `load`, leaving disabled submit buttons, open loading overlays, or closed sockets stuck. Reset transient state inside:
   ```ts
   window.addEventListener('pageshow', (event) => {

@@ -26,10 +26,10 @@
 | | `V5` | Lookbehind regex `(?<=...)` / `(?<!...)` lanza `SyntaxError` al parsear | Safari <= 16.3 |
 | **Safari / WebKit** | `W1` | El teclado solo reduce `visualViewport` (`interactive-widget` no estable; 27.3 beta) | iOS WebKit |
 | | `W2` | Modo escritorio de iPadOS reporta `Macintosh` en el UA | iPadOS 13+ |
-| | `W3` | `new Date('2026-3-5')` sin ceros devuelve `Invalid Date` (válido en Chrome) | WebKit 17.4–18.4 (ok en 26.0) |
-| | `W4` | Expiración de activación async en `clipboard` / `window.open()` + `window.open(..., 'noopener')` devuelve `null` | Safari / WebKit |
+| | `W3` | `new Date('2026-3-5')` sin ceros devuelve `Invalid Date` (usa `new Date(y, m - 1, d)`, no `'YYYY-MM-DD'` UTC) | WebKit <= 18.5 (ok en 26.0) |
+| | `W4` | Expiración async en `clipboard` / `window.open()` + `window.open(..., 'noopener'\|'noreferrer')` devuelve `null` | Safari / WebKit |
 | | `W5` | Hacer clic en `<button>`, `<a>` o checkbox no mueve el foco (`activeElement` -> `BODY`) | Safari (macOS/iOS) |
-| | `W6` | WebKit ITP limita `document.cookie` JS y almacenamiento (7 días de uso de Safari; 24h con link decoration) | Todo WebKit |
+| | `W6` | WebKit ITP limita `document.cookie` JS (máx. 7 días / 24h link decoration) y almacenamiento (7 días de uso de Safari) | Todo WebKit |
 | **Cross-Browser / Móvil** | `M1` | `100vh` usa altura con barra contraída + trampa de contracción `flex` y `transform` | Móvil (peor en iOS) |
 | | `M2` | El scroll colapsa la barra de URL y dispara `window.resize` solo de altura (filtrar solo lógica dependiente de ancho) | Móvil |
 | | `M3` | `overflow-x: hidden` calcula `overflow-y: auto` y rompe `position: sticky` | Chromium y WebKit |

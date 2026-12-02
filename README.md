@@ -10,7 +10,7 @@
 
 Most mobile/Safari skills are broad design-polish checklists or post-hoc QA encyclopedias. Meanwhile, the costliest iOS bugs in production come from **ordinary, standards-looking code** that humans and AI agents write with full confidence—only for it to fail silently on iPhones and iPads:
 
-1. **Valid syntax, different behavior:** `new Date('2026-3-5')` (fails in WebKit 17.4–18.4, passes Chrome), omitting `Referrer-Policy` on WebKit 26.x, clicking `<button>` without focus transfer on Safari, ITP 7-day/24h client cookie caps, or passing `'noopener'` to `window.open()` when you still need to navigate the handle all pass standard linters.
+1. **Valid syntax, different behavior:** `new Date('2026-3-5')` (fails in WebKit <= 18.5, passes Chrome; and naively zero-padding to `'2026-03-05'` shifts from local midnight to UTC midnight), omitting `Referrer-Policy` on WebKit 26.x, clicking `<button>` without focus transfer on Safari, ITP 7-day/24h caps, or passing `'noopener'`/`'noreferrer'` to `window.open()` when you still need to navigate the handle all pass standard linters.
 2. **Build tools silently rewrite safe source CSS:** Even if you write `@media (min-width: 768px)`, PostCSS / Tailwind CSS v4 compiles it to `@media (width >= 768px)`—ignored by Safari <= 16.3. Reading source files misses it completely; you must scan the **built bundle**.
 3. **Version-specific regressions evade DOM probes and emulators:** On iOS 26, `sticky` inside `fixed` overlays can stop painting while `getBoundingClientRect()` and `elementFromPoint()` still report normal coordinates; WebKit 26.x process swaps can inherit the prior site's `Referrer-Policy` (WebKit Bug `309645`, fixed in Safari 27); and Safari 26+ freezes the UA OS token (`18_6` / `18_7`).
 4. **Clear boundary with compatibility linters:** For newer JS/CSS syntax and missing Web APIs (`Set.union`, RegExp `v`, CSS nesting, `Object.groupBy`, `Promise.withResolvers`, `text-wrap: balance`, `anchor-name`, `requestIdleCallback`), use `eslint-plugin-compat`, `es-check`, and Stylelint compatibility plugins backed by `browserslist`. This skill focuses on what those tools cannot catch: **legal syntax that behaves or renders differently on iOS/WebKit**.
@@ -29,10 +29,10 @@ Most mobile/Safari skills are broad design-polish checklists or post-hoc QA ency
 | | `V5` | Regex lookbehind `(?<=...)` / `(?<!...)` crashes bundle at parse time | Safari <= 16.3 |
 | **Safari / WebKit** | `W1` | Keyboard shrinks `visualViewport` only (`interactive-widget` unsupported in stable iOS; 27.3 beta) | iOS WebKit |
 | | `W2` | iPadOS desktop-mode UA reports `Macintosh` (breaks detection & RUM probes) | iPadOS 13+ |
-| | `W3` | Unpadded `new Date('2026-3-5')` returns `Invalid Date` (valid in Chrome) | WebKit 17.4–18.4 (fixed 26.0) |
-| | `W4` | Async `clipboard` / `window.open()` activation expiry + `window.open(..., 'noopener')` returns `null` | Safari / WebKit |
+| | `W3` | Unpadded `new Date('2026-3-5')` returns `Invalid Date` (use `new Date(y, m - 1, d)`, not UTC `'YYYY-MM-DD'`) | WebKit <= 18.5 (fixed 26.0) |
+| | `W4` | Async `clipboard` / `window.open()` activation expiry + `window.open(..., 'noopener'\|'noreferrer')` returns `null` | Safari / WebKit |
 | | `W5` | Clicking `<button>`, `<a>`, or checkboxes does not move focus (`activeElement` -> `BODY`) | Safari (macOS/iOS) |
-| | `W6` | WebKit ITP caps JS `document.cookie` & storage (7 days of Safari use; 24h w/ link decoration) | All WebKit |
+| | `W6` | WebKit ITP caps `document.cookie` (7d max / 24h link decoration) & storage (7 days of Safari use) | All WebKit |
 | **Cross-Browser / Mobile** | `M1` | `100vh` uses collapsed-bar height + modal `flex` shrink-to-fit & `transform` traps | Mobile (worst on iOS) |
 | | `M2` | Scrolling collapses URL bar and fires height-only `window.resize` (guard width-driven logic only) | Mobile |
 | | `M3` | `overflow-x: hidden` implicitly sets `overflow-y: auto` and kills `position: sticky` | Chromium & WebKit |
@@ -109,21 +109,22 @@ iOS Safari Silent Pitfalls scan | min-safari=16.3 | files=12 | urls=1
     CSS Media Queries Level 4 range syntax (@media (width >= ...)) is ignored completely by Safari <= 16.3.
     Fix: Confirm Safari 16.4+ baseline (--min-safari 16.4; required by Tailwind CSS v4 across multiple features) or downgrade CSS syntax if targeting <= 16.3.
   [ERROR] (W3) src/utils/date.ts:14
-    Unpadded date string "2026-3-5" parses in Chrome/V8 but returns Invalid Date in WebKit 17.4–18.4 (fixed in WebKit 26.0).
-    Fix: Zero-pad month and day to ISO 8601 (e.g. "2026-03-05") or pass numeric parts new Date(2026, 2, 5).
+    Unpadded date string "2026-3-5" parses as local midnight in Chrome/V8 but returns Invalid Date in WebKit <= 18.5 (verified 17.0–18.5; fixed in WebKit 26.0).
+    Fix: Use numeric new Date(year, monthIndex, day) (preserves local midnight) or explicit local timestamp "YYYY-MM-DDT00:00:00". Do NOT zero-pad to date-only "YYYY-MM-DD", which shifts to UTC midnight.
   [ERROR] (V2) http://localhost:3000/
     HTTP response is missing explicit Referrer-Policy header; WebKit 26.x can inherit a stricter policy from the previous cross-site page (WebKit Bug 309645; fixed in Safari 27).
     Fix: Send "Referrer-Policy: strict-origin-when-cross-origin" on HTML document responses and pass referrerPolicy explicitly on same-origin fetch().
 Summary: 3 error(s), 0 warning(s)
 ```
 
-*(Dot-directories such as `.claude` are skipped automatically during source scans; if any files are skipped due to `--max-files`, `--max-bytes`, or read errors, the scanner prints `[INCOMPLETE]` and never reports `[OK]`.)*
+*(Dot-directories such as `.claude` are skipped automatically during source scans; `--built` scans `V4`, `V5`, and `W3`; if any files are skipped due to `--max-files`, `--max-bytes`, or read errors, the scanner prints `[INCOMPLETE]` and exits non-zero unless `--fail-on never`.)*
 
 ### 3. Open the Minimal Repro Lab on a real iPhone
 
 ```bash
 python3 -m http.server 8080 -d "$HOME/.claude/skills/ios-safari-pitfalls/repro"
-# Then open http://<your-lan-ip>:8080/ on iPhone Safari / Chrome
+# Open http://<your-lan-ip>:8080/ on iPhone Safari / Chrome
+# Note: Clipboard tests in w3-w4-w5-js-traps.html require HTTPS (or localhost)
 ```
 
 ---
