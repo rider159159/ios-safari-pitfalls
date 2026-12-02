@@ -161,15 +161,16 @@ Each entry documents a pattern that looks standard, passes linters, and silently
 
 ### W3. Unpadded `new Date('2026-3-5')` returns `Invalid Date` (and why zero-padding date-only strings shifts timezones)
 
-- **Affected versions:** WebKit <= 18.5 (empirically verified failing on WebKit `17.0`, `17.4`, `18.2`, `18.4`, `18.5`).
-- **Fixed in:** WebKit 26.0 (empirically verified valid on WebKit `26.0` & `27.2`).
-- **Verification:** Empirically tested across Chromium 156 and 7 WebKit builds (`17.0`, `17.4`, `18.2`, `18.4`, `18.5`, `26.0`, `27.2`).
-- **Symptom:** Unpadded date strings such as `'2026-3-5'` (single-digit month or day) parse as **local midnight** in Chromium/V8, but silently return `Invalid Date` (`NaN`) in WebKit 17.0–18.5.
+- **Affected versions:** `Invalid Date` on WebKit `17.0`, `17.4`, `18.2`, `18.4`, `18.5`; **UTC midnight** on one build labelled `26.0` (Playwright r2203). 16.x and 18.6 were not tested.
+- **Fixed in:** Matches Chrome on a later `26.0` build (Playwright r2215) and on `26.4`, `26.5`, `26.6`, `27.2`. Which build shipped as iOS 26.0 is unknown, so treat **26.4** as the first safe version.
+- **Verification:** Run in Chromium 156 and the Linux Playwright WebKit builds above, with the timezone set to `Asia/Taipei` and `America/New_York`. `new Date(2026, 2, 5)` and `'2026-03-05T00:00:00'` gave local midnight in the six builds checked (17.0, 17.4, 18.4, 18.5, 26.0, 27.2) and Chromium.
+- **Symptom:** Unpadded date strings such as `'2026-3-5'` (single-digit month or day) are **local midnight** in Chromium/V8, but `Invalid Date` (`NaN`) or a shifted time in older WebKit. Real code usually builds them from a template: `` new Date(`${y}-${m}-${d}`) `` breaks whenever `m` or `d` is below 10.
 - **Critical timezone trap in the naive fix:** Do **NOT** fix `'2026-3-5'` by zero-padding it to date-only `'2026-03-05'`! Per ECMAScript, date-only ISO strings (`YYYY-MM-DD`) parse as **UTC midnight** (`2026-03-05T00:00:00.000Z`), NOT local midnight—shifting by +8h in UTC+8 and turning March 5 into **March 4** in Western Hemisphere timezones!
 - **Note on space-separated & `+0800` dates:** `'2026-03-15 12:00:00'` and `'2026-03-15T12:00:00+0800'` already parse cleanly across all tested WebKit builds `17.0`–`27.2` (pre-17 WebKit was not tested).
 - **Wrong:**
   ```js
-  new Date('2026-3-5');    // Invalid Date in WebKit 17.0–18.5; local midnight in Chrome
+  new Date('2026-3-5');    // Invalid Date in WebKit 17.0–18.5; UTC midnight in one 26.0 build; local midnight in Chrome
+  new Date(`${y}-${m}-${d}`); // Same problem when m < 10 or d < 10
   new Date('2026-03-05');  // Parses as UTC midnight — shifts local date/time!
   ```
 - **Safe (preserves local midnight across all engines):**
@@ -226,9 +227,9 @@ Each entry documents a pattern that looks standard, passes linters, and silently
 
 ### W5. Clicking `<button>`, `<a>`, or `<input type="checkbox">` does not move focus in Safari
 
-- **Affected versions:** Safari on macOS and iOS (all versions).
+- **Affected versions:** Safari, by design. MDN does not separate macOS from iOS.
 - **Fixed in:** Intentional WebKit/Apple native UI convention.
-- **Verification:** MDN & WebKit documentation. **Important:** Linux Playwright WebKit does **not** reproduce this behavior (it focuses the button like Chromium)—verify dropdown/combobox behavior on real macOS/iOS Safari.
+- **Verification:** MDN & WebKit documentation; not verified on a real iPhone (whether tapping also blurs the previous `<input>` there is unconfirmed). **Important:** Linux Playwright WebKit does **not** reproduce this behavior (it focuses the button like Chromium)—verify dropdown/combobox behavior on real macOS/iOS Safari.
 - **Symptom:** Clicking a `<button>` inside a dropdown blurs the active `<input>` and drops `document.activeElement` to `document.body` (`FocusEvent.relatedTarget` is `null`). Comboboxes/menus that close on `focusout` unless focus moves inside the container close before the click fires—or cancel selection.
 - **Safe:**
   - Close popovers via outside `pointerdown` (`!container.contains(e.target)`), not `focusout` alone.

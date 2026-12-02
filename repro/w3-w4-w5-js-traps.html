@@ -21,7 +21,7 @@
 
   <div class="card">
     <h2>W3 — Unpadded <code>new Date('2026-3-5')</code> &amp; the UTC midnight trap</h2>
-    <p><code>'2026-3-5'</code> fails on WebKit &lt;= 18.5 (verified 17.0–18.5; fixed in 26.0). Notice also how zero-padding to date-only <code>'2026-03-05'</code> shifts to <strong>UTC midnight</strong> instead of local midnight—use <code>new Date(2026, 2, 5)</code> or <code>'2026-03-05T00:00:00'</code>.</p>
+    <p><code>'2026-3-5'</code> fails on WebKit 17.0–18.5, is UTC midnight in one 26.0 build, and matches Chrome from 26.4. Notice also how zero-padding to date-only <code>'2026-03-05'</code> shifts to <strong>UTC midnight</strong> instead of local midnight—use <code>new Date(2026, 2, 5)</code> or <code>'2026-03-05T00:00:00'</code>.</p>
     <pre id="w3-out">Running...</pre>
   </div>
 
@@ -55,7 +55,7 @@
   <script>
     // W3
     const w3Cases = [
-      { label: "new Date('2026-3-5')", date: new Date('2026-3-5'), note: 'Invalid Date on WebKit 17.0–18.5; local midnight in Chrome & WebKit 26+' },
+      { label: "new Date('2026-3-5')", date: new Date('2026-3-5'), note: 'Invalid Date on WebKit 17.0–18.5; UTC midnight in one 26.0 build; local midnight in Chrome & WebKit 26.4+' },
       { label: "new Date('2026-03-05')", date: new Date('2026-03-05'), note: 'TRAP: UTC midnight (shifts date/hour in non-UTC timezones!)' },
       { label: 'new Date(2026, 2, 5)', date: new Date(2026, 2, 5), note: 'SAFE: local midnight across all engines' },
       { label: "new Date('2026-03-05T00:00:00')", date: new Date('2026-03-05T00:00:00'), note: 'SAFE: explicit local midnight ISO timestamp' },
